@@ -7,6 +7,7 @@ import StreamingPreferences 1.0
 import ComputerManager 1.0
 import SdlGamepadKeyNavigation 1.0
 import SystemProperties 1.0
+import AwdlSuppressor 1.0
 
 Flickable {
     id: settingsPage
@@ -2100,6 +2101,92 @@ Flickable {
                     onCheckedChanged: {
                         StreamingPreferences.detectNetworkBlocking = checked
                     }
+                }
+
+                Column {
+                    width: parent.width
+                    spacing: 5
+                    visible: Qt.platform.os == "osx"
+
+                    CheckBox {
+                        id: suppressAwdlCheck
+                        width: parent.width
+                        text: qsTr("Pause AirDrop and AirPlay (AWDL) while streaming to reduce Wi-Fi stutter")
+                        font.pointSize: 12
+                        checked: StreamingPreferences.suppressAwdl
+                        onCheckedChanged: {
+                            // This is called on init, so only do the work if we've
+                            // actually changed the value.
+                            if (StreamingPreferences.suppressAwdl != checked) {
+                                StreamingPreferences.suppressAwdl = checked
+
+                                if (checked && AwdlSuppressor.helperStatus === AwdlSuppressor.HS_NOT_REGISTERED) {
+                                    AwdlSuppressor.registerHelper()
+                                }
+                            }
+                        }
+
+                        ToolTip.delay: 1000
+                        ToolTip.timeout: -1
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("AWDL powers AirDrop, AirPlay, Sidecar, and Universal Control. It periodically moves your Wi-Fi radio to another channel, which causes stutter and latency spikes. These features are unavailable while a stream is running. This requires installing a small helper that runs as an administrator.")
+                    }
+
+                    Label {
+                        width: parent.width
+                        visible: suppressAwdlCheck.checked || AwdlSuppressor.helperStatus !== AwdlSuppressor.HS_NOT_REGISTERED
+                        font.pointSize: 10
+                        wrapMode: Text.Wrap
+                        text: {
+                            var status
+                            switch (AwdlSuppressor.helperStatus) {
+                            case AwdlSuppressor.HS_ENABLED:
+                                status = qsTr("Helper is installed and ready.")
+                                break
+                            case AwdlSuppressor.HS_REQUIRES_APPROVAL:
+                                status = qsTr("Helper needs your approval in System Settings > General > Login Items.")
+                                break
+                            default:
+                                status = qsTr("Helper is not installed.")
+                                break
+                            }
+
+                            if (AwdlSuppressor.lastError !== "") {
+                                status += " " + AwdlSuppressor.lastError
+                            }
+
+                            return status
+                        }
+                    }
+
+                    Row {
+                        spacing: 8
+                        visible: suppressAwdlCheck.checked || AwdlSuppressor.helperStatus !== AwdlSuppressor.HS_NOT_REGISTERED
+
+                        Button {
+                            text: qsTr("Install Helper")
+                            visible: AwdlSuppressor.helperStatus === AwdlSuppressor.HS_NOT_REGISTERED
+                            onClicked: AwdlSuppressor.registerHelper()
+                        }
+
+                        Button {
+                            text: qsTr("Open Login Items")
+                            visible: AwdlSuppressor.helperStatus === AwdlSuppressor.HS_REQUIRES_APPROVAL
+                            onClicked: AwdlSuppressor.openLoginItemsSettings()
+                        }
+
+                        Button {
+                            text: qsTr("Remove Helper")
+                            visible: AwdlSuppressor.helperStatus === AwdlSuppressor.HS_ENABLED ||
+                                     AwdlSuppressor.helperStatus === AwdlSuppressor.HS_REQUIRES_APPROVAL
+                            onClicked: {
+                                AwdlSuppressor.unregisterHelper()
+                                suppressAwdlCheck.checked = false
+                            }
+                        }
+                    }
+
+                    Component.onCompleted: AwdlSuppressor.refreshStatus()
                 }
             }
         }

@@ -12,6 +12,10 @@ win32:!winrt {
     SUBDIRS += AntiHooking
     app.depends += AntiHooking
 }
+macx {
+    SUBDIRS += awdl-helper
+    app.depends += awdl-helper
+}
 
 # Support debug and release builds from command line for CI
 CONFIG += debug_and_release

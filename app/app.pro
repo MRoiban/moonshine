@@ -176,9 +176,12 @@ macx {
         -framework Metal \
         -framework MetalKit \
         -framework QuartzCore \
+        -framework ServiceManagement \
         -framework VideoToolbox
     CONFIG += ffmpeg
-    OBJECTIVE_SOURCES += streaming/input/macfnkeys.mm
+    OBJECTIVE_SOURCES += streaming/input/macfnkeys.mm \
+        backend/awdlsuppressor_mac.mm
+    INCLUDEPATH += $$PWD/../awdl-helper
 }
 
 SOURCES += \
@@ -217,6 +220,7 @@ SOURCES += \
     streaming/floatbuffer.cpp \
     streaming/streamutils.cpp \
     backend/autoupdatechecker.cpp \
+    backend/awdlsuppressor.cpp \
     path.cpp \
     settings/mappingmanager.cpp \
     gui/sdlgamepadkeynavigation.cpp \
@@ -259,6 +263,7 @@ HEADERS += \
     streaming/floatbuffer.h \
     streaming/streamutils.h \
     backend/autoupdatechecker.h \
+    backend/awdlsuppressor.h \
     path.h \
     settings/mappingmanager.h \
     gui/sdlgamepadkeynavigation.h \
@@ -618,6 +623,14 @@ macx {
     APP_BUNDLE_RESOURCES.path = Contents/Resources
 
     QMAKE_BUNDLE_DATA += APP_BUNDLE_RESOURCES
+
+    # AWDL helper daemon, registered at runtime with SMAppService
+    AWDL_HELPER_BINARY.files = $$OUT_PWD/../awdl-helper/MoonshineAWDLHelper
+    AWDL_HELPER_BINARY.path = Contents/MacOS
+    AWDL_HELPER_DAEMON_PLIST.files = $$PWD/../awdl-helper/com.mroiban.Moonshine.AWDLHelper.plist
+    AWDL_HELPER_DAEMON_PLIST.path = Contents/Library/LaunchDaemons
+
+    QMAKE_BUNDLE_DATA += AWDL_HELPER_BINARY AWDL_HELPER_DAEMON_PLIST
 
     !disable-prebuilts {
         APP_BUNDLE_FRAMEWORKS.files = $$files(../libs/mac/Frameworks/*.framework, true) $$files(../libs/mac/lib/*.dylib, true)

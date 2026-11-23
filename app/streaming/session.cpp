@@ -2,6 +2,7 @@
 #include "settings/streamingpreferences.h"
 #include "streaming/streamutils.h"
 #include "backend/richpresencemanager.h"
+#include "backend/awdlsuppressor.h"
 
 #ifdef HAVE_FFMPEG
 #include "imgui.h"
@@ -1996,6 +1997,11 @@ void Session::exec()
         SDL_DisableScreenSaver();
     }
 
+    // Keep AWDL from hopping the Wi-Fi radio off-channel while streaming
+    if (m_Preferences->suppressAwdl) {
+        AwdlSuppressor::get()->acquire();
+    }
+
     // Hide Qt's fake mouse cursor on EGLFS systems
     if (QGuiApplication::platformName() == "eglfs") {
         QGuiApplication::setOverrideCursor(QCursor(Qt::BlankCursor));
@@ -2401,6 +2407,7 @@ DispatchDeferredCleanup:
     // so we can return to the Qt GUI ASAP.
     m_InputHandler->setCaptureActive(false);
     SDL_EnableScreenSaver();
+    AwdlSuppressor::get()->release();
     SDL_SetHint(SDL_HINT_TIMER_RESOLUTION, "0");
     if (QGuiApplication::platformName() == "eglfs") {
         QGuiApplication::restoreOverrideCursor();

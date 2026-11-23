@@ -92,6 +92,14 @@ if [ "$SIGNING_IDENTITY" != "" ]; then
   echo Signing app bundle
   codesign --force --deep --options runtime --timestamp "${ENTITLEMENT_ARGS[@]}" \
     --sign "$SIGNING_IDENTITY" "$BUILD_FOLDER/app/Moonshine.app" || fail "Signing failed!"
+
+  # --deep applies the app's identifier and entitlements to nested code, so
+  # re-sign the AWDL helper on its own and then reseal the app around it.
+  echo Signing AWDL helper
+  codesign --force --options runtime --timestamp --identifier com.mroiban.Moonshine.AWDLHelper \
+    --sign "$SIGNING_IDENTITY" "$BUILD_FOLDER/app/Moonshine.app/Contents/MacOS/MoonshineAWDLHelper" || fail "AWDL helper signing failed!"
+  codesign --force --options runtime --timestamp "${ENTITLEMENT_ARGS[@]}" \
+    --sign "$SIGNING_IDENTITY" "$BUILD_FOLDER/app/Moonshine.app" || fail "Signing failed!"
 fi
 
 echo Creating DMG

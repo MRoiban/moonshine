@@ -54,6 +54,7 @@
 #define SER_SWAPFACEBUTTONS "swapfacebuttons"
 #define SER_CAPTURESYSKEYS "capturesyskeys"
 #define SER_KEEPAWAKE "keepawake"
+#define SER_SUPPRESSAWDL "suppressawdl"
 #define SER_AUDIOPLAYBACKTHRESHOLDMS "audioplaybackthresholdms"
 #define SER_AUDIODROPTHRESHOLDMS "audiodropthresholdms"
 #define SER_AUDIOQUEUETHRESHOLDMS "audioqueuethresholdms"
@@ -209,6 +210,7 @@ void StreamingPreferences::reload()
     reverseScrollDirection = settings.value(SER_REVERSESCROLL, false).toBool();
     swapFaceButtons = settings.value(SER_SWAPFACEBUTTONS, false).toBool();
     keepAwake = settings.value(SER_KEEPAWAKE, true).toBool();
+    suppressAwdl = settings.value(SER_SUPPRESSAWDL, false).toBool();
     audioPlaybackThresholdMs = clampAudioPlaybackThreshold(settings.value(SER_AUDIOPLAYBACKTHRESHOLDMS,
                                                                           kDefaultAudioPlaybackThresholdMs).toInt());
     audioDropThresholdMs = clampAudioDropThreshold(settings.value(SER_AUDIODROPTHRESHOLDMS,
@@ -495,6 +497,7 @@ void StreamingPreferences::save()
     settings.setValue(SER_SWAPFACEBUTTONS, swapFaceButtons);
     settings.setValue(SER_CAPTURESYSKEYS, captureSysKeysMode);
     settings.setValue(SER_KEEPAWAKE, keepAwake);
+    settings.setValue(SER_SUPPRESSAWDL, suppressAwdl);
     settings.setValue(SER_AUDIOPLAYBACKTHRESHOLDMS, clampAudioPlaybackThreshold(audioPlaybackThresholdMs));
     settings.setValue(SER_AUDIODROPTHRESHOLDMS, clampAudioDropThreshold(audioDropThresholdMs));
     settings.setValue(SER_AUDIOQUEUETHRESHOLDMS, clampAudioDropThreshold(audioDropThresholdMs));

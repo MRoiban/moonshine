@@ -49,6 +49,7 @@
 #include "gui/computermodel.h"
 #include "gui/appmodel.h"
 #include "backend/autoupdatechecker.h"
+#include "backend/awdlsuppressor.h"
 #include "backend/computermanager.h"
 #include "backend/systemproperties.h"
 #include "streaming/session.h"
@@ -957,6 +958,14 @@ int main(int argc, char *argv[])
                                                       [](QQmlEngine* qmlEngine, QJSEngine*) -> QObject* {
                                                           return new SdlGamepadKeyNavigation(StreamingPreferences::get(qmlEngine));
                                                       });
+    qmlRegisterSingletonType<AwdlSuppressor>("AwdlSuppressor", 1, 0,
+                                             "AwdlSuppressor",
+                                             [](QQmlEngine*, QJSEngine*) -> QObject* {
+                                                 // Shared with Session, so QML must not delete it
+                                                 QObject* suppressor = AwdlSuppressor::get();
+                                                 QQmlEngine::setObjectOwnership(suppressor, QQmlEngine::CppOwnership);
+                                                 return suppressor;
+                                             });
     qmlRegisterSingletonType<StreamingPreferences>("StreamingPreferences", 1, 0,
                                                    "StreamingPreferences",
                                                    [](QQmlEngine* qmlEngine, QJSEngine*) -> QObject* {
