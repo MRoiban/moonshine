@@ -668,12 +668,8 @@ void FramePacer::submitFrame(AVFrame* frame)
     int count = std::max((int)FrameQueue::instance().count(), 1);
 
     // plot a smoother queue size average
-    static FloatBuffer avgQueueFB{256};
-    avgQueueFB.push((float)count);
-    float avgQueueDepth = avgQueueFB.average();
-
     ImGuiPlots::instance().observeFloat(PLOT_DROPPED_PACER, (float) dropCount);
-    ImGuiPlots::instance().observeFloat(PLOT_QUEUED_FRAMES, avgQueueDepth);
+    float avgQueueDepth = ImGuiPlots::instance().observeFloatReturnAvg(PLOT_QUEUED_FRAMES, (float)count);
     Stats::instance().SubmitAvgQueueSize(avgQueueDepth);
 
     if (m_RenderThread == nullptr) {
