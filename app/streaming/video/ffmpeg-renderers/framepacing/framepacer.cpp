@@ -5,6 +5,7 @@
 #include "imgui/devui.h"
 #include "imgui/imgui_plots.h"
 #include "streaming/qpc.h"
+#include "streaming/session.h"
 
 #include <algorithm>
 #include <chrono>
@@ -204,7 +205,7 @@ void FramePacer::deinit()
     if (m_VsyncSource) {
         m_VsyncSource->stop();
     }
-    m_WaitVsync.notify_all();
+    wakeWaiters();
 
     // Stop and clear out FrameQueue
     FrameQueue::instance().stop();
@@ -218,6 +219,9 @@ void FramePacer::deinit()
             }
         }
         else {
+            // Stop any further overlay callbacks
+            Session::get()->getOverlayManager().setOverlayRenderer(nullptr);
+
             // Notify the main thread renderer that it is being destroyed soon
             m_Renderer->cleanupRenderContext();
         }
@@ -231,7 +235,7 @@ void FramePacer::deinit()
     }
 
     // Stop the vsync thread (it stops after checking m_Stopping)
-    m_WaitVsync.notify_all();
+    wakeWaiters();
     if (m_VsyncThread != nullptr) {
         SDL_WaitThread(m_VsyncThread, nullptr);
         m_VsyncThread = nullptr;
@@ -405,6 +409,9 @@ int FramePacer::renderThread(void* context)
     #endif
     }
 
+    // Stop any further overlay callbacks
+    Session::get()->getOverlayManager().setOverlayRenderer(nullptr);
+
     // Notify the renderer that it is being destroyed soon
     // NB: This must happen on the same thread that calls renderFrame().
     me->m_Renderer->cleanupRenderContext();
@@ -480,7 +487,7 @@ bool FramePacer::renderModeImmediate()
     uint64_t beforeRenderUs = LiGetMicroseconds();
     Stats::instance().SubmitPacerTime(beforeRenderUs - static_cast<uint64_t>(m_CurrentFrame->pkt_dts));
 
-    m_Renderer->renderFrame(m_CurrentFrame);
+    renderCurrentFrame();
 
     FQLog("> Frame rendered [mode immediate] [pts: %.3fs] [%.3ffps] [%.3fhz] [queued %d] [dropped %d]\n",
           m_CurrentFrame->pts / 90000.0,
@@ -534,7 +541,7 @@ bool FramePacer::renderModeDisplayLocked()
     Stats::instance().SubmitPacerTime(beforeRenderUs - static_cast<uint64_t>(m_CurrentFrame->pkt_dts));
 
     // Render it
-    m_Renderer->renderFrame(m_CurrentFrame);
+    renderCurrentFrame();
 
     FQLog(
         "> Frame rendered [mode display-locked] [pts: %.3fs] [stream %.3ffps] [display %.3fhz] "
@@ -548,6 +555,30 @@ bool FramePacer::renderModeDisplayLocked()
 
     // Keep m_CurrentFrame alive in case we need to reuse it on the next present
     return true;
+}
+
+// Synchronize renderFrame() with setHdrMode() and notifyWindowChanged().
+// VTMetal is excluded because its renderFrame() can block on the main thread,
+// which would deadlock if the main thread waits on the render lock. It
+// serializes its own window and HDR state on the main thread.
+void FramePacer::renderCurrentFrame()
+{
+    bool lock = m_Renderer->getRendererType() != IFFmpegRenderer::RendererType::VTMetal;
+    if (lock) {
+        m_Renderer->acquireRenderLock();
+    }
+    m_Renderer->renderFrame(m_CurrentFrame);
+    if (lock) {
+        m_Renderer->releaseRenderLock();
+    }
+}
+
+// Wake threads waiting for V-sync. Notify while holding the lock so a waiter
+// can't miss the wakeup between checking stopping() and blocking.
+void FramePacer::wakeWaiters()
+{
+    std::scoped_lock<std::mutex> lock(m_FrameStatsLock);
+    m_WaitVsync.notify_all();
 }
 
 // called by render thread, returns true if we waited, false if we missed the target
@@ -680,7 +711,15 @@ int FramePacer::vsyncThread(void* context)
         }
         else {
             // Let the VSync source wait in the context of our thread
-            me->m_VsyncSource->waitForVsync();
+            if (!me->m_VsyncSource->waitForVsync()) {
+                // Fall back to a fixed delay if the VSync source fails. Waiting on
+                // m_WaitVsync lets deinit() wake us immediately.
+                double rr = me->m_RefreshRate.hz > 0.0 ? me->m_RefreshRate.hz : 60.0;
+                std::unique_lock<std::mutex> lock(me->m_FrameStatsLock);
+                me->m_WaitVsync.wait_for(lock,
+                                         std::chrono::microseconds((int64_t)(1000000.0 / rr)),
+                                         [me] { return me->stopping(); });
+            }
         }
 
         if (me->stopping()) {

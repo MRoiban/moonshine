@@ -50,9 +50,11 @@ public:
         // nothing
     }
 
-    virtual void waitForVsync() {
+    // Returns false if the source failed to wait for V-sync
+    virtual bool waitForVsync() {
         // Synchronous sources must implement waitForVsync()!
         SDL_assert(false);
+        return false;
     }
 };
 
@@ -116,9 +118,11 @@ class FramePacer: public IFramePacer
     static int renderThread(void* context);
     bool renderModeImmediate();
     bool renderModeDisplayLocked();
+    void renderCurrentFrame();
+    void wakeWaiters();
     static int vsyncThread(void* context);
 
-    IFFmpegRenderer* m_Renderer; // owned by ffmpeg.cpp
+    IFFmpegRenderer* m_Renderer = nullptr; // owned by ffmpeg.cpp
     RefreshRateRational m_RefreshRate;
     std::atomic<bool> m_Stopping {false};
     int m_StreamFps;
@@ -131,7 +135,7 @@ class FramePacer: public IFramePacer
     bool m_ImGuiInitialized = false;
     SDL_Thread* m_RenderThread;
     SDL_Thread* m_VsyncThread;
-    IVsyncSource* m_VsyncSource;
+    IVsyncSource* m_VsyncSource = nullptr;
     AVFrame* m_CurrentFrame = nullptr;
     std::atomic<int64_t> m_CurrentFramePts {0};
 

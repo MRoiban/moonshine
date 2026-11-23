@@ -379,9 +379,10 @@ void Stats::formatVideoStats(VIDEO_STATS& stats, char* output, size_t length)
 
         double avgVideoMbps = m_bwTracker.GetAverageMbps();
         double peakVideoMbps = m_bwTracker.GetPeakMbps();
-        const RTP_VIDEO_STATS* rtpVideoStats = LiGetRTPVideoStats();
-        float fecOverhead = (float) rtpVideoStats->packetCountFec * 1.0 /
-                            (rtpVideoStats->packetCountVideo + rtpVideoStats->packetCountFec);
+        RTP_VIDEO_STATS rtpVideoStats;
+        LiGetRTPVideoStats(&rtpVideoStats);
+        uint32_t totalPackets = rtpVideoStats.packetCountVideo + rtpVideoStats.packetCountFec;
+        float fecOverhead = totalPackets ? (float) rtpVideoStats.packetCountFec / totalPackets : 0.0f;
 
         ret = snprintf(&output[offset],
                        length - offset,
