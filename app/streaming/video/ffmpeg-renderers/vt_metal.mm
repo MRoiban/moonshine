@@ -134,7 +134,7 @@ public:
           m_IsFullScreen(false),
           m_ProMotionAllowsVRR(false),
           m_UsePTSForVRR(false),
-          m_UseEDR(false),
+          m_UseEDR(true),
           m_NeedNewDrawable(false),
           m_ShowMetalHUD(false),
           m_MaxPotentialEDR(1.0),
@@ -445,34 +445,17 @@ public:
         paramBuffer.chromaOffset = simd_make_half2(chromaOffset[0],
                                                    chromaOffset[1]);
 
+        // Upstream always sets EDRMetadata for PQ content; the DevUI can disable it.
+        // Apple documents EDR as requiring linear MTLPixelFormatRGBA16Float, but it
+        // also works with MTLPixelFormatBGR10A2Unorm and the PQ colorspace, which
+        // matches Moonlight 6.2's rendering.
         CAEDRMetadata* edrMetadata = nil;
         if (m_UseEDR && frame->color_trc == AVCOL_TRC_SMPTE2084) {
-            // EDR requires a linear floating-point pixel format
-            newPixelFormat = MTLPixelFormatRGBA16Float;
-
-            // change to linear colorspace
-            CFStringRef name;
-            switch (colorspace) {
-                case COLORSPACE_REC_2020:
-                    name = kCGColorSpaceExtendedLinearITUR_2020;
-                    break;
-                case COLORSPACE_REC_601:
-                    name = kCGColorSpaceExtendedLinearSRGB;
-                    break;
-                case COLORSPACE_REC_709:
-                default:
-                    name = kCGColorSpaceExtendedLinearSRGB;
-                    break;
-            }
-
-            CGColorSpaceRelease(newColorSpace);
-            newColorSpace = CGColorSpaceCreateWithName(name);
-
             // MDCV contains min/max values from the host
             // The user can override this if they want to
             if (m_OverrideNits) {
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                            "EDR using user-selected min/max nits %.4f/%.2f, referenceWhite %.2f",
+                            "EDR tone-mapping is enabled using user-selected min/max nits %.4f/%.2f, referenceWhite %.2f",
                             m_MinNits, m_MaxNits, m_ReferenceWhite);
                 edrMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:m_MinNits
                                                                            maxLuminance:m_MaxNits
@@ -480,7 +463,7 @@ public:
             }
             else if (m_MasteringDisplayColorVolume != nullptr) {
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                            "EDR using MasteringDisplayColorVolume from host: min/max nits %.4f/%.2f, referenceWhite %.2f",
+                            "EDR tone-mapping is enabled using MasteringDisplayColorVolume from host: min/max nits %.4f/%.2f, referenceWhite %.2f",
                             m_MinNits, m_MaxNits, m_ReferenceWhite);
                 edrMetadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo:(__bridge NSData*)m_MasteringDisplayColorVolume
                                                                            contentInfo:(__bridge NSData*)m_ContentLightLevelInfo
@@ -490,6 +473,7 @@ public:
 
         // Set the new colorspace and pixelFormat, must be done on main thread
         // or we risk a "Deleted thread with uncommitted CATransaction" error when the render thread exits
+        bool pixelFormatChanged = m_MetalLayer.pixelFormat != newPixelFormat;
         bool applied = m_MainThreadCall.run([this, newPixelFormat, newColorSpace, edrMetadata] {
             m_MetalLayer.EDRMetadata = edrMetadata;
             m_MetalLayer.pixelFormat = newPixelFormat;
@@ -501,7 +485,7 @@ public:
         }
 
         // Get a new drawable if the pixel format was changed
-        if (m_NeedNewDrawable) {
+        if (pixelFormatChanged || m_NeedNewDrawable) {
             nextDrawable(true); // force a new drawable
             m_NeedNewDrawable = false;
         }
@@ -922,6 +906,9 @@ public:
                     metrics.referenceWhite = pfi.referenceWhite;
                     metrics.maxNits = pfi.maxNits;
                 }
+                else {
+                    metrics.currentEDR = 1.0;
+                }
             });
         #endif
         };
@@ -938,13 +925,11 @@ public:
             .vsyncDeadline  = vsyncDeadline
         };
 
-        if (m_UseEDR) {
-            pfi.currentEDR = m_CurrentEDR.load();
-            pfi.maxPotentialEDR = m_MaxPotentialEDR;
-            pfi.maxReferenceEDR = m_MaxReferenceEDR;
-            pfi.referenceWhite = m_ReferenceWhite;
-            pfi.maxNits = m_MaxNits;
-        }
+        pfi.currentEDR = m_CurrentEDR.load();
+        pfi.maxPotentialEDR = m_MaxPotentialEDR;
+        pfi.maxReferenceEDR = m_MaxReferenceEDR;
+        pfi.referenceWhite = m_ReferenceWhite;
+        pfi.maxNits = m_MaxNits;
 
         // prefer the user's choice from DevUI, or use auto-detection
         pfi.presentMode = m_RequestedPresentMode;
