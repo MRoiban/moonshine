@@ -6,6 +6,11 @@
 #include <QSettings>
 #include <QCoreApplication>
 
+#ifdef Q_OS_DARWIN
+#include <pwd.h>
+#include <unistd.h>
+#endif
+
 QString Path::s_CacheDir;
 QString Path::s_LogDir;
 QString Path::s_BoxArtCacheDir;
@@ -114,12 +119,25 @@ void Path::initialize(bool portable)
         s_CacheDir = QDir::currentPath() + "/cache";
     }
     else {
-#ifdef Q_OS_DARWIN
-        // On macOS, $TMPDIR is some random folder under /var/folders/ that nobody can
-        // easily find, so use the system's global tmp directory instead.
-        s_LogDir = "/tmp";
-#else
         s_LogDir = QDir::tempPath();
+#ifdef Q_OS_DARWIN
+        // Log to ~/Library/Logs/Moonshine, where Console.app can find the logs.
+        // Look up the real home directory, since $HOME points into the
+        // container when running under App Sandbox.
+        const struct passwd* user = getpwuid(getuid());
+        if (user != nullptr && user->pw_dir != nullptr && user->pw_dir[0] != '\0') {
+            const QString logDir = QDir(QFile::decodeName(user->pw_dir)).filePath("Library/Logs/Moonshine");
+            if (QDir().mkpath(logDir)) {
+                s_LogDir = logDir;
+            }
+            else {
+                qWarning() << "Unable to create log directory:" << logDir
+                           << "- using temporary directory:" << s_LogDir;
+            }
+        }
+        else {
+            qWarning() << "Unable to resolve the user home directory - using temporary directory:" << s_LogDir;
+        }
 #endif
         s_CacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
         s_BoxArtCacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/boxart";
