@@ -2,6 +2,7 @@
 // libavutil both defining AVMediaType
 #define AVMediaType AVMediaType_FFmpeg
 #include "vt.h"
+#include "vt_metal_sizing.h"
 #include "pacer/displaylink_source.h"
 #include "pacer/mainthreadcall.h"
 #undef AVMediaType
@@ -31,6 +32,7 @@
 #import <dispatch/dispatch.h>
 #import <Metal/Metal.h>
 #import <MetalKit/MetalKit.h>
+#import <QuartzCore/QuartzCore.h>
 
 extern "C" {
     #include <libavutil/pixdesc.h>
@@ -59,13 +61,11 @@ struct Vertex
 // Note that these are in seconds
 struct PresentedFrameInfo
 {
-    uint64_t drawableId;
     int presentMode;
     int pacingMode;
     CFTimeInterval submittedPresentTime;
     CFTimeInterval atTime;
     CFTimeInterval afterMinimumDuration;
-    CFTimeInterval vsyncTimestamp;
     CFTimeInterval vsyncDeadline;
     bool late;
 
@@ -80,12 +80,18 @@ struct PresentedFrameInfo
 // If we don't do this, we can crash during destruction.
 struct PresentCallbackState
 {
-    std::mutex pendingFramesMutex;
-    std::deque<PresentedFrameInfo> pendingFrames;
     std::atomic<bool> stopping{false};
 
     std::atomic<double> lastPresented{0.0};
     std::atomic<double> averageGPUTime{1.0 / 240.0};
+};
+
+// Destruction-safe gate for non-blocking main-thread layer sizing syncs.
+struct LayerSyncState
+{
+    std::mutex mutex;
+    bool stopped = false;
+    std::atomic<bool> syncPending{false};
 };
 
 // https://developer.apple.com/library/archive/documentation/3DDrawing/Conceptual/MTLBestPracticesGuide/TripleBuffering.html
@@ -151,13 +157,13 @@ public:
           m_VsyncDeadline{0.0},
           m_Observer(nil),
           m_IsGPUCapturing(false),
-          m_Drawable(nil),
-          m_CurrentDrawableID(0)
+          m_Drawable(nil)
     {
         StreamingPreferences *prefs = StreamingPreferences::get();
         int maxFramesInFlight = std::clamp(SDL_min(prefs->vtMetalFramesInFlight, MAX_FRAMES_IN_FLIGHT), 2, 3);
         m_MaxFramesInFlight.store(maxFramesInFlight);
         m_PresentState = std::make_shared<PresentCallbackState>();
+        m_LayerSyncState = std::make_shared<LayerSyncState>();
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Metal renderer using MaxFramesInFlight=%d", maxFramesInFlight);
    }
@@ -165,6 +171,10 @@ public:
     virtual ~VTMetalRenderer() override
     { @autoreleasepool {
         m_PresentState->stopping.store(true);
+        if (m_LayerSyncState) {
+            std::lock_guard<std::mutex> lock(m_LayerSyncState->mutex);
+            m_LayerSyncState->stopped = true;
+        }
 
         // Handlers retain only PresentCallbackState, never this renderer. A
         // drawable may never be presented (hidden/aborted), so waiting for its
@@ -263,6 +273,10 @@ public:
     {
         ImGui_ImplMetal_Init(m_MetalLayer.device);
         ImGui_ImplSDL2_InitForMetal(m_Window);
+        m_ImGuiWasActive = false;
+        m_DevUIWasVisible = false;
+        m_ImGuiAcceptingEvents = true;
+        m_LastImGuiOutputFormat = -1;
     }
 
     virtual void ImGui_deinitBackend() override
@@ -283,26 +297,22 @@ public:
         }
 
         if (@available(macOS 13.0, *)) {
-            if (visible) {
-                m_MetalLayer.developerHUDProperties = @{
-                    @"MTL_HUD_OPACITY": @0.8,
-                    @"MTL_HUD_DISABLE_MENU_BAR": @0,
-                    @"MTL_HUD_ALIGNMENT": @"bottomright",
-                    @"MTL_HUD_ELEMENTS": @"device,rosetta,layersize,layerscale,memory,fps,frameinterval,frameintervalgraph,frameintervalhistogram,presentdelay,gputime,thermal,refreshrate,gamemode,client",
-                    @"MTL_HUD_SHOW_METRICS_RANGE": @1,
-                };
-            }
-            else {
-                m_MetalLayer.developerHUDProperties = @{
-                    @"MTL_HUD_OPACITY": @0.0,
-                    @"MTL_HUD_DISABLE_MENU_BAR": @1,
-                };
-            }
+            // Layer properties use different keys from the process-wide
+            // MTL_HUD_* environment variables. Keep the system layout, which
+            // includes the direct/composited indicator alongside layer size.
+            m_MetalLayer.developerHUDProperties = @{
+                @"mode": visible ? @"main" : @"disabled",
+                @"logging": @"disabled"
+            };
         }
     }
 
     virtual void prepareToStop() override
     {
+        if (m_LayerSyncState) {
+            std::lock_guard<std::mutex> lock(m_LayerSyncState->mutex);
+            m_LayerSyncState->stopped = true;
+        }
         m_MainThreadCall.stop();
     }
 
@@ -314,10 +324,21 @@ public:
         return m_IsVsync.load();
     }
 
-    bool updateVideoRegionSizeForFrame(AVFrame* frame)
+    bool prefersEarliestPresentation() const override
     {
-        int drawableWidth, drawableHeight;
-        SDL_Metal_GetDrawableSize(m_Window, &drawableWidth, &drawableHeight);
+        return m_EarliestPresent && m_IsVsync.load() &&
+               (m_RequestedPresentMode == StreamingPreferences::PRESENT_FIXED ||
+                (m_RequestedPresentMode == StreamingPreferences::PRESENT_AUTO && !m_SupportsVRR.load()));
+    }
+
+    bool updateVideoRegionSizeForFrame(AVFrame* frame, int drawableWidth, int drawableHeight)
+    {
+        if (drawableWidth <= 0 || drawableHeight <= 0) {
+            SDL_Metal_GetDrawableSize(m_Window, &drawableWidth, &drawableHeight);
+        }
+        if (drawableWidth <= 0 || drawableHeight <= 0) {
+            return false;
+        }
 
         // Check if anything has changed since the last vertex buffer upload
         if (m_VideoVertexBuffer &&
@@ -653,6 +674,7 @@ public:
             if (m_CVMetalTextures[m_CurrentBuffer][i] != nil) {
                 // release previous texture
                 CFRelease(m_CVMetalTextures[m_CurrentBuffer][i]);
+                m_CVMetalTextures[m_CurrentBuffer][i] = nullptr;
             }
 
             CVReturn err = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, m_TextureCache, pixBuf, nullptr, fmt,
@@ -704,6 +726,12 @@ public:
         m_RenderPassDescriptor.colorAttachments[0].texture = drawable.texture;
         auto commandBuffer = getCommandBuffer();
         auto renderEncoder = [commandBuffer renderCommandEncoderWithDescriptor:m_RenderPassDescriptor];
+        if (!renderEncoder) {
+            m_RenderPassDescriptor.colorAttachments[0].texture = nil;
+            [m_CommandBuffer[m_CurrentBuffer] release];
+            m_CommandBuffer[m_CurrentBuffer] = nil;
+            return;
+        }
 
         // Bind textures and buffers then draw the video region
         [renderEncoder setRenderPipelineState:m_VideoPipelineState];
@@ -728,6 +756,19 @@ public:
         [renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 
         // Now draw any overlays that are enabled
+        const int drawableWidth = static_cast<int>(drawable.texture.width);
+        const int drawableHeight = static_cast<int>(drawable.texture.height);
+        int overlaySpaceWidth = drawableWidth;
+        int overlaySpaceHeight = drawableHeight;
+        VtMetalSizing::selectOverlayCoordinateSpace(
+            m_LayerReducedActive.load(std::memory_order_relaxed),
+            m_BackingWidth.load(std::memory_order_relaxed),
+            m_BackingHeight.load(std::memory_order_relaxed),
+            drawableWidth,
+            drawableHeight,
+            overlaySpaceWidth,
+            overlaySpaceHeight);
+
         for (int i = 0; i < Overlay::OverlayMax; i++) {
             id<MTLTexture> overlayTexture = nullptr;
 
@@ -746,14 +787,14 @@ public:
                 else if (i == Overlay::OverlayDebug) {
                     // Top left
                     renderRect.x = 0;
-                    renderRect.y = m_LastDrawableHeight - overlayTexture.height;
+                    renderRect.y = overlaySpaceHeight - overlayTexture.height;
                 }
 
                 renderRect.w = overlayTexture.width;
                 renderRect.h = overlayTexture.height;
 
                 // Convert screen space to normalized device coordinates
-                StreamUtils::screenSpaceToNormalizedDeviceCoords(&renderRect, m_LastDrawableWidth, m_LastDrawableHeight);
+                StreamUtils::screenSpaceToNormalizedDeviceCoords(&renderRect, overlaySpaceWidth, overlaySpaceHeight);
 
                 Vertex verts[] =
                 {
@@ -776,31 +817,89 @@ public:
         // avoid a crash at shutdown due to ImGui calling SDL
         // TODO; refactor this out to a parent class
         if (!FramePacer::instance().stopping()) {
-            // SDL window/cursor updates run on main; only Metal and ImGui run here.
-            SDL_Event event = {};
-            event.type = SDL_USEREVENT;
-            event.user.code = SDL_CODE_IMGUI_NEW_FRAME;
-            SDL_PushEvent(&event);
-            std::lock_guard<std::mutex> lock(ImGuiPlots::instance().contextMutex());
-            ImGui_ImplMetal_NewFrame(m_RenderPassDescriptor);
-            ImGui::NewFrame();
+            const bool devUIVisible = DevUISettings::instance().IsVisible();
+            const bool showGraphs = Stats::instance().GetShowGraphs();
+            const bool imguiActive = devUIVisible || showGraphs;
 
-            // Dockspace is cool but overkill
-            //ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), ImGuiDockNodeFlags_PassthruCentralNode);
+            if (imguiActive || m_ImGuiWasActive) {
+                // SDL window/cursor updates run on main; only Metal and ImGui run here.
+                SDL_Event event = {};
+                event.type = SDL_USEREVENT;
+                event.user.code = SDL_CODE_IMGUI_NEW_FRAME;
+                SDL_PushEvent(&event);
+                std::lock_guard<std::mutex> lock(ImGuiPlots::instance().contextMutex());
+                if (ImGui::GetCurrentContext()) {
+                    ImGuiIO& io = ImGui::GetIO();
+                    if (imguiActive && !m_ImGuiAcceptingEvents) {
+                        io.ClearEventsQueue();
+                        io.SetAppAcceptingEvents(true);
+                        m_ImGuiAcceptingEvents = true;
+                    }
 
-            DisplayOutputFormat outputFormat =
-                m_MetalLayer.pixelFormat == MTLPixelFormatBGR10A2Unorm ? OUTPUT_IS_PQ
-                : m_MetalLayer.pixelFormat == MTLPixelFormatRGBA16Float ? OUTPUT_IS_LINEAR
-                : OUTPUT_IS_SDR;
-            DevUIColors.InitColors(outputFormat);
+                    // Keep ImGui logical DisplaySize (and SDL mouse mapping) unchanged while
+                    // matching FramebufferScale to the actual Metal drawable texture size.
+                    VtMetalSizing::computeImGuiFramebufferScale(
+                        io.DisplaySize.x,
+                        io.DisplaySize.y,
+                        drawableWidth,
+                        drawableHeight,
+                        io.DisplayFramebufferScale.x,
+                        io.DisplayFramebufferScale.y);
 
-            Stats::instance().RenderGraphs();
-            DevUISettings::instance().Render();
+                    ImGui_ImplMetal_NewFrame(m_RenderPassDescriptor);
+                    ImGui::NewFrame();
 
-            ImGui::EndFrame();
-            ImGui::Render();
-            ImDrawData* draw_data = ImGui::GetDrawData();
-            ImGui_ImplMetal_RenderDrawData(draw_data, commandBuffer, renderEncoder);
+                    // Dockspace is cool but overkill
+                    //ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), ImGuiDockNodeFlags_PassthruCentralNode);
+
+                    DisplayOutputFormat outputFormat =
+                        m_MetalLayer.pixelFormat == MTLPixelFormatBGR10A2Unorm ? OUTPUT_IS_PQ
+                        : m_MetalLayer.pixelFormat == MTLPixelFormatRGBA16Float ? OUTPUT_IS_LINEAR
+                        : OUTPUT_IS_SDR;
+                    if (m_LastImGuiOutputFormat != static_cast<int>(outputFormat)) {
+                        DevUIColors.InitColors(outputFormat);
+                        m_LastImGuiOutputFormat = static_cast<int>(outputFormat);
+                    }
+
+                    if (showGraphs) {
+                        Stats::instance().RenderGraphs();
+                    }
+                    if (devUIVisible || m_DevUIWasVisible) {
+                        DevUISettings::instance().Render();
+                        m_DevUIWasVisible = devUIVisible;
+                    }
+
+                    ImGui::EndFrame();
+                    ImGui::Render();
+                    ImDrawData* draw_data = ImGui::GetDrawData();
+                    if (draw_data && draw_data->CmdListsCount > 0) {
+                        ImGui_ImplMetal_RenderDrawData(draw_data, commandBuffer, renderEncoder);
+                    }
+
+                    if (!imguiActive) {
+                        // One cleanup frame ran after all ImGui overlays closed (clearing
+                        // DevUI keyboard/text-input state and ImGui capture flags). Pause
+                        // event queuing while idle so InputEventsQueue cannot grow.
+                        ImGuiIO& io = ImGui::GetIO();
+                        io.ClearEventsQueue();
+                        io.ClearInputKeys();
+                        io.SetAppAcceptingEvents(false);
+                        m_ImGuiAcceptingEvents = false;
+                    }
+                }
+                m_ImGuiWasActive = imguiActive;
+            }
+            else if (m_ImGuiAcceptingEvents) {
+                // Initial idle frame: suppress ImGui input event queuing while overlays are hidden.
+                std::lock_guard<std::mutex> lock(ImGuiPlots::instance().contextMutex());
+                if (ImGui::GetCurrentContext()) {
+                    ImGuiIO& io = ImGui::GetIO();
+                    io.ClearEventsQueue();
+                    io.ClearInputKeys();
+                    io.SetAppAcceptingEvents(false);
+                }
+                m_ImGuiAcceptingEvents = false;
+            }
         }
 #endif
 
@@ -808,82 +907,29 @@ public:
         m_RenderPassDescriptor.colorAttachments[0].texture = nil;
     }}
 
+    bool isRenderPaused() const override { return m_IsPaused.load(); }
+
+    bool hasFrameToPresent() const override
+    {
+        return m_Drawable && m_CommandBuffer[m_CurrentBuffer];
+    }
+
     virtual void presentFrame(AVFrame* frame, uint64_t targetQpc) override
     { @autoreleasepool {
-        auto commandBuffer = getCommandBuffer();
-        auto drawable = nextDrawable(); // get cached drawable
-        if (!commandBuffer || !drawable) return;
+        if (!hasFrameToPresent()) return;
+        auto commandBuffer = m_CommandBuffer[m_CurrentBuffer];
+        auto drawable = m_Drawable;
 
-        // We need to get the previous frame's pts that was attached by FrameCadence, in case that frame was dropped
-        int64_t prevPts = 0;
-        if (frame->opaque_ref) {
-            auto *data = reinterpret_cast<MLFrameData *>(frame->opaque_ref->data);
-            prevPts = data->prevPts;
-        }
+        auto* data = frame->opaque_ref ? reinterpret_cast<MLFrameData*>(frame->opaque_ref->data) : nullptr;
+        const int64_t prevPts = data ? data->prevPts : 0;
+        const bool isNewFrame = !data || !data->submitted;
+        if (data) data->submitted = true;
 
-        // Warning: These callbacks must not use any member variables besides m_PresentState (using state->)
+        // Only capture values and shared callback state. The renderer and
+        // AVFrame can both be gone before Metal invokes these handlers.
         auto state = m_PresentState;
 
-        __block bool isNewFrame = prevPts > 0 && frame->pts != prevPts;
-        [drawable addPresentedHandler:^(id<MTLDrawable> d) {
-            if (state->stopping.load()) {
-                return;
-            }
-
-            // values we'll pass to DevUI
-            double presentDelayMs = 0.0;
-            double presentIntervalMs = 0.0;
-
-            // Graph frametime. Note that d.presentedTime can be 0.0 if the frame was missed for some reason.
-            CFTimeInterval lastPresented = (CFTimeInterval)state->lastPresented.load();
-            FQLog("[%f] dID %lu d.presentedTime %f, lastPresented %f, frametime %.3fms",
-                CACurrentMediaTime(), (unsigned long)d.drawableID, d.presentedTime, lastPresented, (d.presentedTime - lastPresented) * 1000.0);
-
-            // frametime, not counting duplicates in DL mode
-            if (isNewFrame) {
-                if (lastPresented > 0.0 && d.presentedTime > 0.0) {
-                    presentIntervalMs = (d.presentedTime - lastPresented) * 1000.0;
-                    ImGuiPlots::instance().observeFloat(PLOT_FRAMETIME, static_cast<float>(presentIntervalMs));
-                }
-                state->lastPresented.store((double)d.presentedTime);
-            }
-
-            // present-to-display latency
-            {
-                std::lock_guard<std::mutex> lock(state->pendingFramesMutex);
-                for (auto it = state->pendingFrames.begin(); it != state->pendingFrames.end(); ++it) {
-                    if (it->drawableId == d.drawableID) {
-                        const double submittedPresentTime = it->submittedPresentTime;
-                        int presentMode = it->presentMode;
-
-                        if (d.presentedTime > 0.0) {
-                            double presentDelay = d.presentedTime - submittedPresentTime;
-                            Stats::instance().SubmitPresentTimeUs(
-                                static_cast<uint64_t>(presentDelay * 1000000), presentMode);
-                            presentDelayMs = presentDelay * 1000.0;
-                            ImGuiPlots::instance().observeFloat(PLOT_PRESENT_DELAY, static_cast<float>(presentDelayMs));
-                        }
-
-                        state->pendingFrames.erase(it);
-                        break;
-                    }
-                }
-            }
-
-        #ifndef IMGUI_DISABLE
-            DevUISettings::instance().UpdateMetrics([&](DevUIMetrics& metrics) {
-                if (presentDelayMs > 0.0) {
-                    metrics.presentDelayMs.add(presentDelayMs);
-                    metrics.presentIntervalMs.add(presentIntervalMs);
-                }
-            });
-        #endif
-        }];
-
-        auto recordPresentedFrame = [state](const PresentedFrameInfo& pfi) {
-            std::lock_guard<std::mutex> lock(state->pendingFramesMutex);
-            state->pendingFrames.push_back(pfi);
-
+        auto recordPresentedFrame = [](const PresentedFrameInfo& pfi) {
         #ifndef IMGUI_DISABLE
             // pass this info for display in the dev UI
             // More stats are set when the frame is presented in addPresentedHandler
@@ -918,10 +964,8 @@ public:
         CFTimeInterval vsyncDeadline = m_VsyncDeadline.load();
 
         auto pfi = PresentedFrameInfo{
-            .drawableId     = m_CurrentDrawableID,
             .pacingMode     = FramePacer::instance().GetPacingMode(),
             .atTime         = 0.0,
-            .vsyncTimestamp = vsyncTimestamp,
             .vsyncDeadline  = vsyncDeadline
         };
 
@@ -996,7 +1040,11 @@ public:
 
             pfi.afterMinimumDuration = duration;
         }
-        else if (pfi.presentMode == StreamingPreferences::PRESENT_FIXED) {
+        // With fixed V-sync, an untimed present uses the earliest refresh.
+        // Keep explicit timing for display-locked playback and the opt-out.
+        else if (pfi.presentMode == StreamingPreferences::PRESENT_FIXED &&
+                 (pfi.pacingMode == StreamingPreferences::FRAME_PACING_DISPLAY_LOCKED ||
+                  !prefersEarliestPresentation())) {
             // Vsync enabled, schedule frames at vsync timestamps. A server that supports
             // clientRefreshRateX100 is needed if the refresh rate is fractional.
 
@@ -1016,38 +1064,65 @@ public:
                 targetTime += interval;
             }
 
-            // If we're in Display-locked mode, make sure we're rendering every frame
-            if (pfi.pacingMode == StreamingPreferences::FRAME_PACING_DISPLAY_LOCKED) {
-                pfi.late = false;
-
-                // If our timestamp is more than 1 frame away from the previous
-                static CFTimeInterval lastAtTime = 0.0;
-                if (lastAtTime > 0.0) {
-                    if (targetTime - lastAtTime > interval * 1.001) {
-                        pfi.late = true;
-                    }
-
-                    // NSLog(@"deadline %f targetTime %f sinceLast %.3fms tillDeadline %.3fms\n",
-                    //     QpcToMs(targetQpc) / 1000.0, targetTime, (targetTime - lastAtTime) * 1000.0, (targetTime - CACurrentMediaTime()) * 1000.0);
-                }
-                lastAtTime = targetTime;
-            }
             pfi.atTime = targetTime;
-
             if (pfi.pacingMode == StreamingPreferences::FRAME_PACING_DISPLAY_LOCKED) {
+                pfi.late = m_LastAtTime > 0.0 && targetTime - m_LastAtTime > interval * 1.001;
+                m_LastAtTime = targetTime;
                 pfi.afterMinimumDuration = interval;
             }
         }
 
+        const bool fixedImmediate = pfi.presentMode == StreamingPreferences::PRESENT_FIXED &&
+                                    pfi.pacingMode == StreamingPreferences::FRAME_PACING_IMMEDIATE;
+        const bool earliest = fixedImmediate && pfi.atTime == 0.0;
+        if (m_LastEarliest != static_cast<int>(earliest)) {
+            m_LastEarliest = earliest;
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Metal earliest presentation and newest-frame queue: %s (V-sync %s, %d drawables)",
+                        earliest ? "on" : "off", m_IsVsync.load() ? "on" : "off", m_MaxFramesInFlight.load());
+        }
+
+        const uint64_t nowUs = LiGetMicroseconds();
+        const uint64_t beforePresentUs = isNewFrame && data && data->receiveUs && data->receiveUs <= nowUs
+                ? nowUs - data->receiveUs : 0;
         pfi.submittedPresentTime = CACurrentMediaTime();
 
-        // (From Retroarch)
-        // Use addScheduledHandler to present, following Apple's recommendation.
-        // According to Apple (and used by MoltenVK), it is more performant to call
-        // [drawable present] from within a scheduled-handler than to use
-        // [commandBuffer presentDrawable:]. This provides better frame pacing
-        // because presentation is queued when the command buffer is scheduled
-        // (added to GPU queue), not when it completes.
+        // The drawable owns its timing sample. No lookup by drawable ID or
+        // unbounded list of pending frames if a drawable is never displayed.
+        const CFTimeInterval submitted = pfi.submittedPresentTime;
+        const int presentMode = pfi.presentMode;
+        [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+            const CFTimeInterval shown = d.presentedTime;
+            if (state->stopping.load()) return;
+            if (!std::isfinite(shown) || shown <= submitted) {
+                if (fixedImmediate) Stats::instance().SubmitInvalidPresentation(earliest, shown == 0);
+                return;
+            }
+
+            const double presentDelayMs = (shown - submitted) * 1000.0;
+            const auto delayUs = static_cast<uint64_t>(presentDelayMs * 1000.0);
+            Stats::instance().SubmitPresentTimeUs(delayUs, presentMode,
+                    beforePresentUs ? beforePresentUs + delayUs : 0,
+                    fixedImmediate ? (earliest ? FixedTiming::Earliest : FixedTiming::Scheduled) : FixedTiming::Other);
+            ImGuiPlots::instance().observeFloat(PLOT_PRESENT_DELAY, static_cast<float>(presentDelayMs));
+
+            double intervalMs = 0;
+            if (isNewFrame) {
+                const double previous = state->lastPresented.exchange(shown);
+                if (previous > 0 && shown > previous) {
+                    intervalMs = (shown - previous) * 1000.0;
+                    ImGuiPlots::instance().observeFloat(PLOT_FRAMETIME, static_cast<float>(intervalMs));
+                }
+            }
+#ifndef IMGUI_DISABLE
+            DevUISettings::instance().UpdateMetrics([&](DevUIMetrics& metrics) {
+                metrics.presentDelayMs.add(presentDelayMs);
+                if (intervalMs > 0) metrics.presentIntervalMs.add(intervalMs);
+            });
+#endif
+        }];
+
+        // Queue presentation as soon as Metal schedules the buffer.
         [commandBuffer addScheduledHandler:^(id<MTLCommandBuffer>) {
             if (state->stopping.load()) {
                 return;
@@ -1086,6 +1161,9 @@ public:
 
             // track GPU time
             const CFTimeInterval GPUTime = cb.GPUEndTime - cb.GPUStartTime;
+            if (cb.status != MTLCommandBufferStatusCompleted || cb.GPUStartTime <= 0 ||
+                    !std::isfinite(GPUTime) || GPUTime <= 0) return;
+            Stats::instance().SubmitGpuTimeUs(static_cast<uint64_t>(GPUTime * 1000000.0));
             const double alpha = 0.25f;
             double avgGPUTime = (GPUTime * alpha) + (state->averageGPUTime.load() * (1.0 - alpha));
             state->averageGPUTime.store(avgGPUTime);
@@ -1101,9 +1179,8 @@ public:
         // also check for updated DevUI settings
         applyDevUIConfig();
 
-        // Force a new drawable for the next frame.
-        // We expect this to block, this works better for
-        // frame pacing than a semaphore according to RetroArch
+        // Acquire before selecting another frame. Under load this wait
+        // provides backpressure without holding an already dequeued frame.
         nextDrawable(true);
     }}
 
@@ -1132,18 +1209,21 @@ public:
             return;
         }
 
-        // Handle changes to the video size or drawable size
-        if (!updateVideoRegionSizeForFrame(frame)) {
+        // Acquire and validate the drawable before computing video NDC so
+        // stale pre-fetched drawables from a prior layer size are discarded.
+        id<CAMetalDrawable> drawable = acquireValidatedDrawable();
+        if (drawable == nullptr) {
+            return;
+        }
+
+        // Handle changes to the video size or actual drawable size
+        const int drawableWidth = static_cast<int>(drawable.texture.width);
+        const int drawableHeight = static_cast<int>(drawable.texture.height);
+        if (!updateVideoRegionSizeForFrame(frame, drawableWidth, drawableHeight)) {
             // Trigger the main thread to recreate the decoder
             SDL_Event event;
             event.type = SDL_RENDER_DEVICE_RESET;
             SDL_PushEvent(&event);
-            return;
-        }
-
-        // Render to the next drawable
-        id<CAMetalDrawable> drawable = nextDrawable();
-        if (drawable == nullptr) {
             return;
         }
 
@@ -1252,7 +1332,7 @@ public:
         // we'll reuse one renderPassDescriptor by changing its texture
         m_RenderPassDescriptor = [[MTLRenderPassDescriptor alloc] init];
         m_RenderPassDescriptor.colorAttachments[0].loadAction = MTLLoadActionClear;
-        m_RenderPassDescriptor.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        m_RenderPassDescriptor.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
         m_RenderPassDescriptor.colorAttachments[0].storeAction = MTLStoreActionStore;
 
         // Add the Metal view to the window if we're not in test-only mode
@@ -1467,7 +1547,7 @@ public:
 
             bool isVRR = m_MinRefreshInterval != m_MaxRefreshInterval;
             m_IsFullScreen = ((nswindow.styleMask & NSWindowStyleMaskFullScreen) == NSWindowStyleMaskFullScreen);
-            bool isProMotion = screen.displayUpdateGranularity > 0.0;
+            bool isProMotion = isVRR && screen.displayUpdateGranularity > 0.0;
             if (isProMotion) {
                 if (m_ProMotionAllowsVRR) {
                     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
@@ -1491,7 +1571,7 @@ public:
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Min/max refresh interval: %.2f/%.2f ms",
                         m_MinRefreshInterval * 1000.0, m_MaxRefreshInterval * 1000.0);
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Display update granularity: %.2f ms",
-                        screen.displayUpdateGranularity);
+                        screen.displayUpdateGranularity * 1000.0);
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Supports VRR: %s",
                         isVRR ? "yes" : (isProMotion ? "no, display is ProMotion" : "no, only one refresh interval"));
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Is fullscreen: %s",
@@ -1520,6 +1600,7 @@ public:
             }
 
             setCurrentEDR(screen);
+            updateMetalLayerDrawableSize(true);
 
         #ifndef IMGUI_DISABLE
             DevUISettings::instance().SetConfig([=](DevUIConfig& config) {
@@ -1529,6 +1610,241 @@ public:
             });
         #endif
         }
+    }
+
+    static void queryDisplayModes(CGDirectDisplayID displayId,
+                                  int& outScreenBackingWidth,
+                                  int& outScreenBackingHeight,
+                                  int& outNativePixelWidth,
+                                  int& outNativePixelHeight)
+    {
+        outScreenBackingWidth = 0;
+        outScreenBackingHeight = 0;
+        outNativePixelWidth = 0;
+        outNativePixelHeight = 0;
+
+        if (CGDisplayModeRef curMode = CGDisplayCopyDisplayMode(displayId)) {
+            outScreenBackingWidth = static_cast<int>(CGDisplayModeGetPixelWidth(curMode));
+            outScreenBackingHeight = static_cast<int>(CGDisplayModeGetPixelHeight(curMode));
+            CGDisplayModeRelease(curMode);
+        }
+
+        // Mirrored sets can report another display's native mode; keep default backing size.
+        if (CGDisplayIsInMirrorSet(displayId)) {
+            return;
+        }
+
+        NSDictionary* opts = @{
+            (__bridge NSString*)kCGDisplayShowDuplicateLowResolutionModes: @YES
+        };
+        CFArrayRef modeList = CGDisplayCopyAllDisplayModes(displayId, (__bridge CFDictionaryRef)opts);
+        if (!modeList) {
+            return;
+        }
+
+        uint64_t bestNativePixels = 0;
+        const CFIndex count = CFArrayGetCount(modeList);
+        for (CFIndex i = 0; i < count; i++) {
+            auto mode = static_cast<CGDisplayModeRef>(const_cast<void*>(CFArrayGetValueAtIndex(modeList, i)));
+            if ((CGDisplayModeGetIOFlags(mode) & kDisplayModeNativeFlag) != 0) {
+                const uint64_t pw = static_cast<uint64_t>(CGDisplayModeGetPixelWidth(mode));
+                const uint64_t ph = static_cast<uint64_t>(CGDisplayModeGetPixelHeight(mode));
+                if (pw * ph > bestNativePixels) {
+                    bestNativePixels = pw * ph;
+                    outNativePixelWidth = static_cast<int>(pw);
+                    outNativePixelHeight = static_cast<int>(ph);
+                }
+            }
+        }
+        CFRelease(modeList);
+    }
+
+    void updateMetalLayerDrawableSize(bool forceRefreshDisplayMode)
+    {
+        if (![NSThread isMainThread] || !m_MetalLayer || !m_Window) {
+            return;
+        }
+
+        VtMetalSizing::MetalLayerSizingInput input;
+        input.allowScaledFullscreenCap = m_EnableNativeFullscreenScale;
+
+        int sdlWinW = 0, sdlWinH = 0;
+        SDL_GetWindowSize(m_Window, &sdlWinW, &sdlWinH);
+        int sdlBackingW = 0, sdlBackingH = 0;
+        SDL_Metal_GetDrawableSize(m_Window, &sdlBackingW, &sdlBackingH);
+
+        const CGSize layerBounds = m_MetalLayer.bounds.size;
+        input.windowLogicalWidth = layerBounds.width > 0.0 ? static_cast<int>(std::lround(layerBounds.width)) : sdlWinW;
+        input.windowLogicalHeight = layerBounds.height > 0.0 ? static_cast<int>(std::lround(layerBounds.height)) : sdlWinH;
+        input.backingWidth = sdlBackingW;
+        input.backingHeight = sdlBackingH;
+
+        NSWindow* nswindow = getNSWindow();
+        NSScreen* screen = nswindow ? [nswindow screen] : nil;
+        const Uint32 windowFlags = SDL_GetWindowFlags(m_Window);
+        const bool sdlFullscreen = (windowFlags & SDL_WINDOW_FULLSCREEN) != 0;
+
+        if (nswindow) {
+            input.backingScaleFactor = static_cast<double>(nswindow.backingScaleFactor);
+            if (layerBounds.width > 0.0 && layerBounds.height > 0.0 &&
+                input.backingScaleFactor > 0.0 && (windowFlags & SDL_WINDOW_ALLOW_HIGHDPI)) {
+                input.backingWidth = static_cast<int>(std::lround(layerBounds.width * input.backingScaleFactor));
+                input.backingHeight = static_cast<int>(std::lround(layerBounds.height * input.backingScaleFactor));
+            }
+            const bool cocoaFullscreen = (nswindow.styleMask & NSWindowStyleMaskFullScreen) == NSWindowStyleMaskFullScreen;
+            input.isFullscreen = cocoaFullscreen || sdlFullscreen;
+        }
+        else {
+            input.isFullscreen = sdlFullscreen;
+            if (input.windowLogicalWidth > 0 && input.backingWidth > 0) {
+                input.backingScaleFactor = static_cast<double>(input.backingWidth) / static_cast<double>(input.windowLogicalWidth);
+            }
+        }
+
+        if (screen) {
+            if (input.backingScaleFactor <= 0.0) {
+                input.backingScaleFactor = static_cast<double>(screen.backingScaleFactor);
+            }
+            input.screenLogicalWidth = static_cast<int>(std::lround(screen.frame.size.width));
+            input.screenLogicalHeight = static_cast<int>(std::lround(screen.frame.size.height));
+
+            // Only enumerate CG display modes when we may actually cap a scaled HiDPI fullscreen layer.
+            if (input.allowScaledFullscreenCap && input.isFullscreen && input.backingScaleFactor > 1.01) {
+                NSNumber* screenNumber = screen.deviceDescription[@"NSScreenNumber"];
+                if (screenNumber) {
+                    const CGDirectDisplayID displayId = static_cast<CGDirectDisplayID>([screenNumber unsignedIntValue]);
+                    if (forceRefreshDisplayMode || displayId != m_CachedDisplayId ||
+                        m_CachedNativePixelWidth <= 0 || m_CachedNativePixelHeight <= 0) {
+                        queryDisplayModes(displayId,
+                                          m_CachedScreenBackingWidth, m_CachedScreenBackingHeight,
+                                          m_CachedNativePixelWidth, m_CachedNativePixelHeight);
+                        m_CachedDisplayId = displayId;
+                    }
+                    input.screenBackingWidth = m_CachedScreenBackingWidth;
+                    input.screenBackingHeight = m_CachedScreenBackingHeight;
+                    input.nativePixelWidth = m_CachedNativePixelWidth;
+                    input.nativePixelHeight = m_CachedNativePixelHeight;
+                }
+            }
+
+            if (input.screenBackingWidth <= 0 || input.screenBackingHeight <= 0) {
+                input.screenBackingWidth = static_cast<int>(std::lround(screen.frame.size.width * screen.backingScaleFactor));
+                input.screenBackingHeight = static_cast<int>(std::lround(screen.frame.size.height * screen.backingScaleFactor));
+            }
+        }
+
+        const auto decision = VtMetalSizing::computeTargetMetalLayerSize(input);
+        if (decision.targetDrawableWidth <= 0 || decision.targetDrawableHeight <= 0) {
+            return;
+        }
+
+        const CGSize currentLayerSize = m_MetalLayer.drawableSize;
+        const double currentScale = static_cast<double>(m_MetalLayer.contentsScale);
+        const bool layerSizeDiffers =
+            std::lround(currentLayerSize.width) != decision.targetDrawableWidth ||
+            std::lround(currentLayerSize.height) != decision.targetDrawableHeight;
+        const bool layerScaleDiffers = std::fabs(currentScale - decision.targetContentsScale) > 0.001;
+
+        const bool targetChanged =
+            m_TargetDrawableWidth.load(std::memory_order_relaxed) != decision.targetDrawableWidth ||
+            m_TargetDrawableHeight.load(std::memory_order_relaxed) != decision.targetDrawableHeight;
+
+        m_BackingWidth.store(input.backingWidth, std::memory_order_relaxed);
+        m_BackingHeight.store(input.backingHeight, std::memory_order_relaxed);
+        m_TargetDrawableWidth.store(decision.targetDrawableWidth, std::memory_order_relaxed);
+        m_TargetDrawableHeight.store(decision.targetDrawableHeight, std::memory_order_relaxed);
+        m_LayerReducedActive.store(decision.reducedFromBacking, std::memory_order_relaxed);
+
+        // Touch the CAMetalLayer only when reducing or restoring from a reduced state, or when out of sync.
+        if (decision.reducedFromBacking || m_LayerReducedFromBacking) {
+            if (layerSizeDiffers || layerScaleDiffers) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                m_MetalLayer.contentsScale = static_cast<CGFloat>(decision.targetContentsScale);
+                m_MetalLayer.drawableSize = CGSizeMake(decision.targetDrawableWidth, decision.targetDrawableHeight);
+                [CATransaction commit];
+            }
+        }
+        m_LayerReducedFromBacking = decision.reducedFromBacking;
+
+        // A persistent SDL/WindowServer mismatch must not restart our retry
+        // budget every time the render thread requests a resync.
+        if (targetChanged) {
+            m_LayerSizeGeneration.fetch_add(1, std::memory_order_release);
+        }
+
+        if (decision.targetDrawableWidth != m_LastLoggedTargetWidth ||
+            decision.targetDrawableHeight != m_LastLoggedTargetHeight ||
+            decision.reducedFromBacking != m_LastLoggedReduced) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Metal layer drawable size: %dx%d (backing %dx%d, logical %dx%d, native %dx%d, scale %.3f, reduced=%d, fullscreen=%d)",
+                        decision.targetDrawableWidth, decision.targetDrawableHeight,
+                        input.backingWidth, input.backingHeight,
+                        input.windowLogicalWidth, input.windowLogicalHeight,
+                        input.nativePixelWidth, input.nativePixelHeight,
+                        decision.targetContentsScale,
+                        decision.reducedFromBacking ? 1 : 0,
+                        input.isFullscreen ? 1 : 0);
+            m_LastLoggedTargetWidth = decision.targetDrawableWidth;
+            m_LastLoggedTargetHeight = decision.targetDrawableHeight;
+            m_LastLoggedReduced = decision.reducedFromBacking;
+        }
+    }
+
+    void scheduleLayerSizeSyncOnMainThread()
+    {
+        if (!m_LayerSyncState || m_LayerSyncState->syncPending.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        auto syncState = m_LayerSyncState;
+        VTMetalRenderer* selfPtr = this;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            std::lock_guard<std::mutex> lock(syncState->mutex);
+            syncState->syncPending.store(false, std::memory_order_release);
+            if (!syncState->stopped) {
+                selfPtr->updateMetalLayerDrawableSize(false);
+            }
+        });
+    }
+
+    id<CAMetalDrawable> acquireValidatedDrawable()
+    {
+        const uint64_t layerGen = m_LayerSizeGeneration.load(std::memory_order_acquire);
+        const int targetW = m_TargetDrawableWidth.load(std::memory_order_relaxed);
+        const int targetH = m_TargetDrawableHeight.load(std::memory_order_relaxed);
+        const int cachedW = m_Drawable ? static_cast<int>(m_Drawable.texture.width) : 0;
+        const int cachedH = m_Drawable ? static_cast<int>(m_Drawable.texture.height) : 0;
+
+        id<CAMetalDrawable> drawable = nil;
+        const bool changed = layerGen != m_SeenLayerSizeGeneration;
+        if (changed) m_LayerDriftSyncAttempts = 0;
+        if (m_LayerDriftSyncAttempts < 3 && VtMetalSizing::shouldRefreshCachedDrawable(
+                layerGen, m_SeenLayerSizeGeneration, cachedW, cachedH, targetW, targetH)) {
+            m_SeenLayerSizeGeneration = layerGen;
+            drawable = nextDrawable(true);
+        }
+        else {
+            drawable = nextDrawable(false);
+        }
+
+        if (!drawable) {
+            return nil;
+        }
+
+        const int actualW = static_cast<int>(drawable.texture.width);
+        const int actualH = static_cast<int>(drawable.texture.height);
+        if (targetW > 0 && targetH > 0) {
+            if (actualW == targetW && actualH == targetH) {
+                m_LayerDriftSyncAttempts = 0;
+            }
+            else if (m_LayerDriftSyncAttempts < 3) {
+                // SDL/AppKit updated CAMetalLayer asynchronously; re-sync on main without blocking.
+                m_LayerDriftSyncAttempts++;
+                scheduleLayerSizeSyncOnMainThread();
+            }
+        }
+
+        return drawable;
     }
 
     bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) override
@@ -1565,6 +1881,8 @@ public:
     void setPaused(bool isPaused)
     {
         m_IsPaused.store(isPaused);
+        m_PresentState->lastPresented.store(0.0);
+        Stats::instance().SetPaused(isPaused);
 
         if (isPaused) {
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Metal renderer paused, window not visible");
@@ -1649,7 +1967,6 @@ public:
             }
 
             m_Drawable = [drawable retain];
-            m_CurrentDrawableID = m_Drawable.drawableID;
         }
 
         return m_Drawable;
@@ -1669,11 +1986,10 @@ public:
     #ifndef IMGUI_DISABLE
         // we may need to apply changes from DevUI, but only check once per second
         uint64_t now = QpcNow();
-        static uint64_t lastDevUI = 0;
-        if (lastDevUI > 0 && QpcToMs(now - lastDevUI) < 1000.0) {
+        if (m_LastDevUI > 0 && QpcToMs(now - m_LastDevUI) < 1000.0) {
             return;
         }
-        lastDevUI = now;
+        m_LastDevUI = now;
 
         auto cfg = DevUISettings::instance().GetConfig();
         if (m_MaxFramesInFlight.load() != cfg.maxFramesInFlight) {
@@ -1758,6 +2074,7 @@ public:
             }
         }
 
+        m_EarliestPresent = cfg.earliestPresent;
         if (m_ShowMetalHUD != cfg.showMetalHud) {
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Applied change of showMetalHud to %d", cfg.showMetalHud);
             m_ShowMetalHUD = cfg.showMetalHud;
@@ -1810,6 +2127,10 @@ private:
     CFTimeInterval m_MaxRefreshInterval;
     std::atomic<bool> m_SupportsVRR;
     std::atomic<bool> m_IsPaused;
+    bool m_EarliestPresent = StreamingPreferences::get()->metalEarliestPresent;
+    uint64_t m_LastDevUI = 0;
+    int m_LastEarliest = -1;
+    CFTimeInterval m_LastAtTime = 0;
     std::atomic<bool> m_IsVsync;
     std::atomic<double> m_VsyncTimestamp;
     std::atomic<double> m_VsyncDeadline;
@@ -1817,7 +2138,32 @@ private:
     VTMetalObserver* m_Observer;
     bool m_IsGPUCapturing;
     id<CAMetalDrawable> m_Drawable;
-    unsigned long m_CurrentDrawableID;
+    const bool m_EnableNativeFullscreenScale = StreamingPreferences::get()->metalNativeFullscreen &&
+                                             qgetenv("VT_METAL_NATIVE_SCALE") != "0";
+    std::shared_ptr<LayerSyncState> m_LayerSyncState;
+    std::atomic<uint64_t> m_LayerSizeGeneration{0};
+    std::atomic<int> m_BackingWidth{0};
+    std::atomic<int> m_BackingHeight{0};
+    std::atomic<int> m_TargetDrawableWidth{0};
+    std::atomic<int> m_TargetDrawableHeight{0};
+    std::atomic<bool> m_LayerReducedActive{false};
+    uint64_t m_SeenLayerSizeGeneration = 0;
+    int m_LayerDriftSyncAttempts = 0;
+    bool m_LayerReducedFromBacking = false;
+    CGDirectDisplayID m_CachedDisplayId = kCGNullDirectDisplay;
+    int m_CachedScreenBackingWidth = 0;
+    int m_CachedScreenBackingHeight = 0;
+    int m_CachedNativePixelWidth = 0;
+    int m_CachedNativePixelHeight = 0;
+    int m_LastLoggedTargetWidth = -1;
+    int m_LastLoggedTargetHeight = -1;
+    bool m_LastLoggedReduced = false;
+#ifndef IMGUI_DISABLE
+    bool m_ImGuiWasActive = false;
+    bool m_DevUIWasVisible = false;
+    bool m_ImGuiAcceptingEvents = true;
+    int m_LastImGuiOutputFormat = -1;
+#endif
 };
 
 IFFmpegRenderer* VTMetalRendererFactory::createRenderer(bool hwAccel) {
@@ -1828,12 +2174,14 @@ IFFmpegRenderer* VTMetalRendererFactory::createRenderer(bool hwAccel) {
     VTMetalRenderer* _renderer;
     id _note;
     id _note2;
+    NSMutableArray* _layerNotes;
 }
 
 - (id)initWithRenderer:(VTMetalRenderer *)renderer forWindow:(NSWindow *)window {
     self = [super init];
     if (self) {
         _renderer = renderer;
+        _layerNotes = [[NSMutableArray alloc] init];
 
         void (^pauseIfHidden)(NSNotification*) = ^(NSNotification *note) {
             if (!_renderer) return;
@@ -1847,8 +2195,21 @@ IFFmpegRenderer* VTMetalRendererFactory::createRenderer(bool hwAccel) {
 
         void (^updateEDR)(NSNotification*) = ^(NSNotification *note) {
             if (!_renderer) return;
-            NSScreen* screen = [NSScreen mainScreen];
-            _renderer->setCurrentEDR(screen);
+            NSScreen* screen = _renderer->getNSWindow().screen;
+            if (screen) _renderer->setCurrentEDR(screen);
+            _renderer->updateMetalLayerDrawableSize(true);
+        };
+
+        void (^updateLayerSize)(NSNotification*) = ^(NSNotification *note) {
+            (void)note;
+            if (!_renderer) return;
+            _renderer->updateMetalLayerDrawableSize(false);
+        };
+
+        void (^updateLayerSizeAndDisplay)(NSNotification*) = ^(NSNotification *note) {
+            (void)note;
+            if (!_renderer) return;
+            _renderer->updateMetalLayerDrawableSize(true);
         };
 
         // Pause rendering when off screen or hidden
@@ -1856,11 +2217,35 @@ IFFmpegRenderer* VTMetalRendererFactory::createRenderer(bool hwAccel) {
                                                                   object:window
                                                                    queue:[NSOperationQueue mainQueue]
                                                               usingBlock:pauseIfHidden];
-        // Watch for EDR changes
+        // Watch for EDR and screen scaling/mode changes
         _note2 = [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
                                                                    object:NSApp
                                                                     queue:[NSOperationQueue mainQueue]
                                                                usingBlock:updateEDR];
+
+        // Keep CAMetalLayer drawable sizing synchronized across SDL/AppKit resizes,
+        // backing scale changes, monitor moves, and fullscreen transitions.
+        NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+        [_layerNotes addObject:[nc addObserverForName:NSWindowDidResizeNotification
+                                               object:window
+                                                queue:[NSOperationQueue mainQueue]
+                                           usingBlock:updateLayerSize]];
+        [_layerNotes addObject:[nc addObserverForName:NSWindowDidEnterFullScreenNotification
+                                               object:window
+                                                queue:[NSOperationQueue mainQueue]
+                                           usingBlock:updateLayerSize]];
+        [_layerNotes addObject:[nc addObserverForName:NSWindowDidExitFullScreenNotification
+                                               object:window
+                                                queue:[NSOperationQueue mainQueue]
+                                           usingBlock:updateLayerSize]];
+        [_layerNotes addObject:[nc addObserverForName:NSWindowDidChangeBackingPropertiesNotification
+                                               object:window
+                                                queue:[NSOperationQueue mainQueue]
+                                           usingBlock:updateLayerSizeAndDisplay]];
+        [_layerNotes addObject:[nc addObserverForName:NSWindowDidChangeScreenNotification
+                                               object:window
+                                                queue:[NSOperationQueue mainQueue]
+                                           usingBlock:updateLayerSizeAndDisplay]];
     }
     return self;
 }
@@ -1873,6 +2258,13 @@ IFFmpegRenderer* VTMetalRendererFactory::createRenderer(bool hwAccel) {
     if (_note2) {
         [[NSNotificationCenter defaultCenter] removeObserver:_note2];
         _note2 = nil;
+    }
+    if (_layerNotes) {
+        for (id obs in _layerNotes) {
+            [[NSNotificationCenter defaultCenter] removeObserver:obs];
+        }
+        [_layerNotes release];
+        _layerNotes = nil;
     }
     _renderer = nullptr;
 }

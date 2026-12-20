@@ -1,6 +1,7 @@
 #include "streamingpreferences.h"
 #include "utils.h"
 
+#include <SDL.h>
 #include <QSettings>
 #include <QTranslator>
 #include <QCoreApplication>
@@ -24,6 +25,8 @@
 #define SER_GAMEOPTS "gameopts"
 #define SER_HEADTRACKING "headtracking"
 #define SER_HOSTAUDIO "hostaudio"
+#define SER_STREAMMIC "streammic"
+#define SER_MIC_CAPTURE_DEVICE "miccapturedevice"
 #define SER_MULTICONT "multicontroller"
 #define SER_AUDIOCFG "audiocfg"
 #define SER_SPATIALAUDIOCFG "spatialaudiocfg"
@@ -72,6 +75,8 @@
 #define SER_FRAMEPACINGMODE "framePacingMode"
 #define SER_FRAMEPRESENTMODE "presentMode"
 #define SER_SHOWPERFORMANCEGRAPHS "showPerformanceGraphs"
+#define SER_METAL_NATIVE_FULLSCREEN "metalNativeFullscreen"
+#define SER_METAL_EARLIEST_PRESENT "metalEarliestPresent"
 #define SER_VTMETALFRAMESINFLIGHT "vtMetalFramesInFlight"
 
 #define CURRENT_DEFAULT_VER 2
@@ -191,6 +196,8 @@ void StreamingPreferences::reload()
     enableVsync = settings.value(SER_VSYNC, true).toBool();
     gameOptimizations = settings.value(SER_GAMEOPTS, true).toBool();
     playAudioOnHost = settings.value(SER_HOSTAUDIO, false).toBool();
+    streamMicToHost = settings.value(SER_STREAMMIC, false).toBool();
+    micCaptureDevice = settings.value(SER_MIC_CAPTURE_DEVICE).toString();
     multiController = settings.value(SER_MULTICONT, true).toBool();
     enableMdns = settings.value(SER_MDNS, true).toBool();
     quitAppAfter = settings.value(SER_QUITAPPAFTER, false).toBool();
@@ -253,6 +260,9 @@ void StreamingPreferences::reload()
 
     audioRenderer = AudioRenderer::AUDIO_RENDERER_SDL;
     spatialAudioConfig = SpatialAudioConfig::SAC_DISABLED;
+    metalNativeFullscreen = settings.value(SER_METAL_NATIVE_FULLSCREEN, true).toBool();
+    metalEarliestPresent = settings.value(SER_METAL_EARLIEST_PRESENT, true).toBool();
+    metalPerformanceHud = settings.value(MetalHudKey, false).toBool();
     vtMetalFramesInFlight = 3;
 #ifdef Q_OS_DARWIN
     vtMetalFramesInFlight = settings.value(SER_VTMETALFRAMESINFLIGHT, 3).toInt();
@@ -466,6 +476,8 @@ void StreamingPreferences::save()
     settings.setValue(SER_VSYNC, enableVsync);
     settings.setValue(SER_GAMEOPTS, gameOptimizations);
     settings.setValue(SER_HOSTAUDIO, playAudioOnHost);
+    settings.setValue(SER_STREAMMIC, streamMicToHost);
+    settings.setValue(SER_MIC_CAPTURE_DEVICE, micCaptureDevice);
     settings.setValue(SER_MULTICONT, multiController);
     settings.setValue(SER_MDNS, enableMdns);
     settings.setValue(SER_QUITAPPAFTER, quitAppAfter);
@@ -514,6 +526,9 @@ void StreamingPreferences::save()
     settings.setValue(SER_FRAMEPRESENTMODE, static_cast<int>(presentMode));
     settings.setValue(SER_SHOWPERFORMANCEGRAPHS, showPerformanceGraphs);
     settings.setValue(SER_VTMETALFRAMESINFLIGHT, vtMetalFramesInFlight);
+    settings.setValue(SER_METAL_NATIVE_FULLSCREEN, metalNativeFullscreen);
+    settings.setValue(SER_METAL_EARLIEST_PRESENT, metalEarliestPresent);
+    settings.setValue(MetalHudKey, metalPerformanceHud);
 }
 
 int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool yuv444)
@@ -570,4 +585,24 @@ int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool
     }
 
     return qRound(resolutionFactor * frameRateFactor) * 1000;
+}
+
+QStringList StreamingPreferences::getMicCaptureDeviceNames() const
+{
+    QStringList devices;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        qWarning() << "Cannot enumerate microphones:" << SDL_GetError();
+        return devices;
+    }
+
+    const int count = SDL_GetNumAudioDevices(SDL_TRUE);
+    for (int i = 0; i < count; ++i) {
+        const char* name = SDL_GetAudioDeviceName(i, SDL_TRUE);
+        if (name && *name) {
+            devices.append(QString::fromUtf8(name));
+        }
+    }
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    devices.removeDuplicates();
+    return devices;
 }

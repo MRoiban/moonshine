@@ -207,6 +207,14 @@ public:
         // Don't wait by default
     }
 
+    // Some renderers skip drawing while occluded or when no drawable is
+    // available. Do not present or count a frame that wasn't encoded.
+    virtual bool hasFrameToPresent() const { return true; }
+    virtual bool isRenderPaused() const { return false; }
+
+    // In Immediate mode, present without a timestamp and replace pending frames.
+    virtual bool prefersEarliestPresentation() const { return false; }
+
     virtual void presentFrame(AVFrame*, uint64_t) {
         // Nothing
     }

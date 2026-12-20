@@ -12,18 +12,20 @@ SdlAudioRenderer::SdlAudioRenderer(int audioPlaybackThresholdMs, int audioDropTh
             m_AudioDropThresholdMs(SDL_max(1, audioDropThresholdMs)),
             m_WaitingForPlaybackThreshold(audioPlaybackThresholdMs > 0)
 {
-    SDL_assert(!SDL_WasInit(SDL_INIT_AUDIO));
-
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+    // Microphone capture may already own a reference to SDL audio.
+    m_AudioInitialized = SDL_InitSubSystem(SDL_INIT_AUDIO) == 0;
+    if (!m_AudioInitialized) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "SDL_InitSubSystem(SDL_INIT_AUDIO) failed: %s",
                      SDL_GetError());
-        SDL_assert(SDL_WasInit(SDL_INIT_AUDIO));
     }
 }
 
 bool SdlAudioRenderer::prepareForPlayback(const OPUS_MULTISTREAM_CONFIGURATION* opusConfig)
 {
+    if (!m_AudioInitialized) {
+        return false;
+    }
     SDL_AudioSpec want, have;
 
     SDL_zero(want);
@@ -95,8 +97,9 @@ SdlAudioRenderer::~SdlAudioRenderer()
         SDL_free(m_AudioBuffer);
     }
 
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
-    SDL_assert(!SDL_WasInit(SDL_INIT_AUDIO));
+    if (m_AudioInitialized) {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
 }
 
 void* SdlAudioRenderer::getAudioBuffer(int*)

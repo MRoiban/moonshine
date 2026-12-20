@@ -15,6 +15,7 @@ public:
     Q_INVOKABLE static int
     getDefaultBitrate(int width, int height, int fps, bool yuv444);
 
+    Q_INVOKABLE QStringList getMicCaptureDeviceNames() const;
     Q_INVOKABLE void save();
 
     void reload();
@@ -178,6 +179,8 @@ public:
     Q_PROPERTY(bool enableVsync MEMBER enableVsync NOTIFY enableVsyncChanged)
     Q_PROPERTY(bool gameOptimizations MEMBER gameOptimizations NOTIFY gameOptimizationsChanged)
     Q_PROPERTY(bool playAudioOnHost MEMBER playAudioOnHost NOTIFY playAudioOnHostChanged)
+    Q_PROPERTY(bool streamMicToHost MEMBER streamMicToHost NOTIFY streamMicToHostChanged)
+    Q_PROPERTY(QString micCaptureDevice MEMBER micCaptureDevice NOTIFY micCaptureDeviceChanged)
     Q_PROPERTY(bool multiController MEMBER multiController NOTIFY multiControllerChanged)
     Q_PROPERTY(bool enableMdns MEMBER enableMdns NOTIFY enableMdnsChanged)
     Q_PROPERTY(bool quitAppAfter MEMBER quitAppAfter NOTIFY quitAppAfterChanged)
@@ -224,6 +227,9 @@ public:
     Q_PROPERTY(PresentMode presentMode MEMBER presentMode NOTIFY presentModeChanged)
     Q_PROPERTY(bool showPerformanceGraphs MEMBER showPerformanceGraphs NOTIFY showPerformanceGraphsChanged)
     Q_PROPERTY(int vtMetalFramesInFlight MEMBER vtMetalFramesInFlight NOTIFY vtMetalFramesInFlightChanged)
+    Q_PROPERTY(bool metalNativeFullscreen MEMBER metalNativeFullscreen NOTIFY metalNativeFullscreenChanged)
+    Q_PROPERTY(bool metalEarliestPresent MEMBER metalEarliestPresent NOTIFY metalEarliestPresentChanged)
+    Q_PROPERTY(bool metalPerformanceHud MEMBER metalPerformanceHud NOTIFY metalPerformanceHudChanged)
 
     Q_INVOKABLE bool retranslate();
     Q_INVOKABLE QString getActiveStreamQuitShortcutText() const;
@@ -239,6 +245,8 @@ public:
     bool enableVsync;
     bool gameOptimizations;
     bool playAudioOnHost;
+    bool streamMicToHost;
+    QString micCaptureDevice;
     bool multiController;
     bool enableMdns;
     bool quitAppAfter;
@@ -286,6 +294,10 @@ public:
     PresentMode presentMode;
     bool showPerformanceGraphs;
     int vtMetalFramesInFlight;
+    bool metalNativeFullscreen;
+    bool metalEarliestPresent;
+    static constexpr const char* MetalHudKey = "metalPerformanceHud";
+    bool metalPerformanceHud;
 
 signals:
     void displayModeChanged();
@@ -295,6 +307,8 @@ signals:
     void enableVsyncChanged();
     void gameOptimizationsChanged();
     void playAudioOnHostChanged();
+    void streamMicToHostChanged();
+    void micCaptureDeviceChanged();
     void multiControllerChanged();
     void unsupportedFpsChanged();
     void enableMdnsChanged();
@@ -337,6 +351,9 @@ signals:
     void presentModeChanged();
     void showPerformanceGraphsChanged();
     void vtMetalFramesInFlightChanged();
+    void metalNativeFullscreenChanged();
+    void metalEarliestPresentChanged();
+    void metalPerformanceHudChanged();
 
 private:
     explicit StreamingPreferences(QQmlEngine *qmlEngine);

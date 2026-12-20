@@ -16,7 +16,7 @@ public:
     Uint32 getPlatformWindowFlags();
 
     static
-    SDL_Window* createTestWindow();
+    SDL_Window* createTestWindow(int x = 0, int y = 0);
 
     static
     void scaleSourceToDestinationSurface(SDL_Rect* src, SDL_Rect* dst);

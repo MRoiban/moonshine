@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <vector>
+#include <array>
 
 extern "C"
 {
@@ -38,7 +38,7 @@ class FrameQueue
     void start();
     void stop();
 
-    int enqueue(AVFrame* frame);
+    int enqueue(AVFrame* frame, bool latestOnly = false);
     AVFrame* dequeue();
     AVFrame* dequeueWithTimeout(double timeoutSeconds);
     void dropFrame(AVFrame* frame);
@@ -79,8 +79,8 @@ class FrameQueue
     mutable std::mutex m_Mutex;
     std::condition_variable m_Cv;
 
-    std::vector<Entry> m_Buffer;
-    int m_Capacity;
+    static constexpr int m_Capacity = 5;
+    std::array<Entry, m_Capacity> m_Buffer{};
     int m_Count;
     int m_Head;
     int m_Tail;

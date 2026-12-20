@@ -4,6 +4,7 @@
 #include "streaming/video/ffmpeg-renderers/renderer.h"
 
 #include <array>
+#include <atomic>
 #include <mutex>
 
 struct Plot {
@@ -27,12 +28,12 @@ class ImGuiPlots
 
     bool isEnabled()
     {
-        return m_isEnabled;
+        return m_isEnabled.load(std::memory_order_relaxed);
     }
 
     void setEnabled(bool enabled)
     {
-        m_isEnabled = enabled;
+        m_isEnabled.store(enabled, std::memory_order_relaxed);
     }
 
     void clearData();
@@ -64,6 +65,6 @@ class ImGuiPlots
     ~ImGuiPlots();
 
     std::array<Plot, PlotCount> plots_;
-    bool m_isEnabled;
+    std::atomic<bool> m_isEnabled;
     std::mutex m_ContextMutex;
 };

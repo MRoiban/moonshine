@@ -54,6 +54,7 @@ public:
      * @param bytes The number of bytes to add.
      */
     void AddBytes(size_t bytes);
+    void Reset();
 
     /**
      * @brief Computes and returns the average bandwidth in Mbps for the most recent 25% of buckets.

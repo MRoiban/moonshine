@@ -1,3 +1,4 @@
+#include <Mic.h>
 #include "session.h"
 #include "settings/streamingpreferences.h"
 #include "streaming/streamutils.h"
@@ -18,6 +19,7 @@
 
 #ifdef HAVE_FFMPEG
 #include "video/ffmpeg.h"
+#include "stats.h"
 #endif
 
 #ifdef HAVE_SLVIDEO
@@ -585,8 +587,7 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
       m_PortTestResults(0),
       m_OpusDecoder(nullptr),
       m_AudioRenderer(nullptr),
-      m_AudioSampleCount(0),
-      m_DropAudioEndTime(0)
+      m_AudioSampleCount(0)
 {
 }
 
@@ -669,8 +670,9 @@ bool Session::initialize(QQuickWindow* qtWindow)
     int x, y, width, height;
     getWindowDimensions(x, y, width, height);
 
-    // Create a hidden window to use for decoder initialization tests
-    SDL_Window* testWindow = StreamUtils::createTestWindow();
+    // Probe the same display we will stream on. A hidden window at (0,0)
+    // can report the primary monitor's refresh rate on multi-display Macs.
+    SDL_Window* testWindow = StreamUtils::createTestWindow(x, y);
     if (!testWindow) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "Failed to create window for hardware decode test: %s",
@@ -1215,8 +1217,9 @@ bool Session::validateLaunch(SDL_Window* testWindow)
         }
     }
 
-    // Test if audio works at the specified audio configuration
-    bool audioTestPassed = testAudio(m_StreamConfig.audioConfiguration);
+    // Native stereo opens in parallel with launch. Keep the surround probe
+    // because it can change the channel count we request from the host.
+    bool audioTestPassed = canPrepareStereoAudio() || testAudio(m_StreamConfig.audioConfiguration);
 
     // Gracefully degrade to stereo if surround sound doesn't work
     if (!audioTestPassed && CHANNEL_COUNT_FROM_AUDIO_CONFIGURATION(m_StreamConfig.audioConfiguration) > 2) {
@@ -1303,6 +1306,9 @@ private:
 
     void run() override
     {
+        // Join the microphone worker before tearing down the control channel.
+        m_Session->m_MicSender.stop();
+
         // Only quit the running app if our session terminated gracefully
         bool shouldQuit =
                 !m_Session->m_UnexpectedTermination &&
@@ -1686,6 +1692,8 @@ bool Session::startConnectionAsync()
         enableGameOptimizations = m_Preferences->gameOptimizations;
     }
 
+    // The local future owns any unused output on failed/cancelled launches.
+    auto preparedAudio = prepareStereoAudio();
     QString rtspSessionUrl;
 
     try {
@@ -1782,13 +1790,29 @@ bool Session::startConnectionAsync()
                                                                          false);
     }
 
+#ifdef HAVE_FFMPEG
+    Stats::instance().BeginSession();
+#endif
+    const bool sendMic = m_Preferences->streamMicToHost;
+    MoonshineSetMicEnabled(sendMic);
     int err = LiStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,
                                 &m_VideoCallbacks, &m_AudioCallbacks,
-                                NULL, 0, NULL, 0);
+                                NULL, 0, &preparedAudio, 0);
     if (err != 0) {
         // We already displayed an error dialog in the stage failure
         // listener.
         return false;
+    }
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Microphone: enabled=%d, host flags=0x%08x, compatible encrypted channel=%d",
+                sendMic, LiGetHostFeatureFlags(), MoonshineCanSendMic());
+    if (sendMic && !MoonshineCanSendMic()) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Microphone disabled: host did not negotiate DuoStream microphone support");
+    }
+    else if (sendMic) {
+        m_MicSender.start(m_Preferences->micCaptureDevice);
     }
 
     emit connectionStarted();
@@ -2087,7 +2111,7 @@ void Session::exec()
             std::lock_guard<std::mutex> lock(ImGuiPlots::instance().contextMutex());
             if (ImGui::GetCurrentContext()) {
                 ImGuiIO& io = ImGui::GetIO();
-                if (io.BackendPlatformUserData != nullptr) {
+                if (io.BackendPlatformUserData != nullptr && io.AppAcceptingEvents) {
                     if (event.type == SDL_USEREVENT && event.user.code == SDL_CODE_IMGUI_NEW_FRAME) {
                         ImGui_ImplSDL2_NewFrame();
                     }
@@ -2446,6 +2470,11 @@ DispatchDeferredCleanup:
     delete m_VideoDecoder;
     m_VideoDecoder = nullptr;
     SDL_UnlockMutex(m_DecoderLock);
+
+#ifdef HAVE_FFMPEG
+    // Include the last partial second, after the decoder and pacer stop.
+    Stats::instance().LogGlobalVideoStats();
+#endif
 
     // Propagate state changes from the SDL window back to the Qt window
     //

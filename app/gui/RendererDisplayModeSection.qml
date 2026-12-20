@@ -11,6 +11,9 @@ Column {
     spacing: 8
 
     property var languageChangedSignal
+    readonly property bool canUseMetal: SystemProperties.isDarwin &&
+                                        (StreamingPreferences.rendererSelection === StreamingPreferences.RS_METAL ||
+                                         StreamingPreferences.rendererSelection === StreamingPreferences.RS_AUTO)
 
     visible: SystemProperties.hasDesktopEnvironment
 
@@ -284,6 +287,49 @@ Column {
         }
 
         CheckBox {
+            Layout.columnSpan: 2
+            Layout.fillWidth: true
+            visible: root.canUseMetal
+            hoverEnabled: true
+            text: qsTr("Limit fullscreen Metal rendering to native display resolution")
+            font.pointSize: 12
+            checked: StreamingPreferences.metalNativeFullscreen
+            onToggled: StreamingPreferences.metalNativeFullscreen = checked
+            ToolTip.delay: 750
+            ToolTip.visible: hovered
+            ToolTip.text: qsTr("Avoid rendering extra pixels when macOS scales a larger image down to the display. This keeps the stream resolution and desktop scaling unchanged.")
+        }
+
+        CheckBox {
+            Layout.columnSpan: 2
+            Layout.fillWidth: true
+            visible: root.canUseMetal
+            enabled: StreamingPreferences.enableVsync && StreamingPreferences.framePacingMode === StreamingPreferences.FRAME_PACING_IMMEDIATE
+            hoverEnabled: true
+            text: qsTr("Present at the earliest available refresh")
+            font.pointSize: 12
+            checked: StreamingPreferences.metalEarliestPresent
+            onToggled: StreamingPreferences.metalEarliestPresent = checked
+            ToolTip.delay: 750
+            ToolTip.visible: hovered
+            ToolTip.text: qsTr("With Immediate pacing and fixed V-sync, Metal presents the newest ready frame at the next available refresh. Older queued frames are skipped during bursts. Press Ctrl+Option+Shift+P during a stream to compare with scheduled presentation.")
+        }
+
+        CheckBox {
+            Layout.columnSpan: 2
+            Layout.fillWidth: true
+            visible: root.canUseMetal
+            hoverEnabled: true
+            text: qsTr("Show Apple’s Metal performance HUD (restart required)")
+            font.pointSize: 12
+            checked: StreamingPreferences.metalPerformanceHud
+            onToggled: StreamingPreferences.metalPerformanceHud = checked
+            ToolTip.delay: 750
+            ToolTip.visible: hovered
+            ToolTip.text: qsTr("Quit and reopen Moonshine to apply this diagnostic setting. In fullscreen, check the layer size in the HUD to see whether macOS uses direct or composited presentation.")
+        }
+
+        CheckBox {
             id: performanceStatsCheck
             Layout.fillWidth: true
             hoverEnabled: true
@@ -320,14 +366,15 @@ Column {
             ToolTip.timeout: -1
             ToolTip.visible: hovered
             ToolTip.text: qsTr(
-                "Displays realtime graphs for monitoring Frametime, Host Frametime, Present Delay, Dropped Frames, and Network Mbps. Click on a graph to view a larger version.")
+                "Track frame timing, dropped frames, queue depth, bitrate and delay trend. A sustained positive trend means frames are arriving progressively later. Click a graph to enlarge it.")
         }
 
         Label {
             Layout.columnSpan: 2
             Layout.fillWidth: true
             id: bitrateDesc
-            text: qsTr("Use <font color=\"skyblue\">Select+Start</font> or <font color=\"skyblue\">Ctrl+Alt+Shift+Space</font> to open the Quick Menu to show/hide stats, graphs, and other advanced controls.")
+            visible: root.canUseMetal
+            text: qsTr("With Metal, use Ctrl+Option+Shift+G to toggle graphs and Ctrl+Option+Shift+S to toggle stats during a stream.")
             font.pointSize: 12
             wrapMode: Text.WordWrap
         }

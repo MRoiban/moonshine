@@ -12,6 +12,7 @@ enum PlotType {
     PLOT_QUEUED_FRAMES,
     PLOT_BANDWIDTH,
     PLOT_PRESENT_DELAY,
+    PLOT_DELAY_TREND,
     PlotCount
 };
 
@@ -42,6 +43,7 @@ inline constexpr std::array<PlotDesc, PlotCount> kPlotDescs = {{
 	{"Frames queued",             PLOT_LABEL_MIN_MAX_AVG_INT, "",  0.0f, 4.0f,   kNoValue, kNoValue},
     {"Video stream",              PLOT_LABEL_MIN_MAX_AVG, "Mbps", -0.1f, 200.0f, kNoValue, kNoValue},
     {"Present delay",             PLOT_LABEL_MIN_MAX_AVG,   "ms", -0.1f, 65.0f,  kNoValue, 64.0f},
+    {"Delay trend",               PLOT_LABEL_MIN_MAX_AVG, "ms/s", kNoValue, kNoValue, kNoValue, kNoValue},
 }};
 
 static_assert(kPlotDescs.size() == PlotCount, "Plot descriptors out of sync with PlotType enum");

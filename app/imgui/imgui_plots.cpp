@@ -33,8 +33,9 @@ ImGuiPlots::ImGuiPlots():
         Plot(kPlotDescs[PLOT_QUEUED_FRAMES]),
         Plot(kPlotDescs[PLOT_BANDWIDTH]),
         Plot(kPlotDescs[PLOT_PRESENT_DELAY]),
+        Plot(kPlotDescs[PLOT_DELAY_TREND]),
     }},
-    m_isEnabled(true)
+    m_isEnabled(false)
 {}
 
 ImGuiPlots::~ImGuiPlots() = default;
@@ -48,7 +49,7 @@ void ImGuiPlots::clearData()
 
 void ImGuiPlots::observeFloat(int plotId, float value)
 {
-    if (!m_isEnabled) {
+    if (!isEnabled()) {
         return;
     }
     assert(plotId >= 0 && plotId < PlotCount);

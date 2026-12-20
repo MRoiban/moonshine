@@ -25,6 +25,32 @@ Moonshine uses its own application identity and settings store. On first launch 
  - Support for both pointer capture (for games) and direct mouse control (for remote desktop)
  - Support for passing system-wide keyboard shortcuts like Alt+Tab to the host
  
+### Metal rendering on macOS
+
+**Limit fullscreen Metal rendering to native display resolution** is enabled by default. On scaled HiDPI displays where macOS uses a larger backing surface than the panel, Moonshine draws fullscreen video at the panel resolution. The host stream and macOS scaling stay unchanged. Disable the option to compare image quality or restore the original backing size.
+
+**Present at the earliest available refresh** is enabled by default for Immediate pacing with fixed V-sync. Metal presents as soon as the display allows. If several decoded frames arrive while the renderer is busy, Moonshine keeps the newest one. The frame pacer counts the skipped frames separately from network loss. Display-locked pacing, variable refresh rate and V-sync off keep their usual timing.
+
+Use **Ctrl+Option+Shift+P** during a fixed-refresh Immediate stream to switch between earliest and scheduled presentation. Allow a second for the switch. It lasts for the current stream. The session log reports separate P50 and P95 times for each mode under **Metal fixed Immediate**. Compare similar scenes on the same display. Zero or invalid display timestamps are counted separately and excluded from latency measurements.
+
+### Monitoring a stream on macOS
+
+Use **Ctrl+Option+Shift+S** for text stats. With Metal, **Ctrl+Option+Shift+G** toggles the graphs for the current stream. To enable them by default, select **Show performance graphs** in Settings.
+
+To check fullscreen presentation, enable **Show Apple’s Metal performance HUD** in Settings, then quit and reopen Moonshine. Look beside the layer size for **Direct** or **Composited**. macOS decides which path to use. This diagnostic is off by default and applies to the whole app. Disable it and restart after testing.
+
+The text overlay shows the median (P50), P95 and P99 over the last two one-second windows. The session log summarizes visible playback, excluding time the Metal window was hidden. **First packet to display** measures each new frame from the first incoming video packet to Metal's presentation timestamp. It excludes host rendering, upstream network time and physical panel response. GPU execution overlaps the submit-to-display interval, so do not sum the rows.
+
+**Delay trend** compares when video frames finish arriving with the host's frame timestamps. A sustained +10 ms/s means frames are falling about 10 ms further behind each second. Negative values indicate catch-up. Network queues, host timing and frame reassembly can all influence the estimate. The graph does not change your bitrate.
+
+The estimator and overlapping audio startup are adapted from [Luma patches 0049 and 0048](https://github.com/yozcinar/moonlight-qt/tree/beta-32). Failed packet submissions use [Moonlight's decoder recovery fix](https://github.com/moonlight-stream/moonlight-qt/commit/127e1d24ea).
+
+### Microphone forwarding
+
+In **Settings → Audio Settings**, enable **Stream client microphone to host** and choose a microphone or the system default. This is off by default. When enabled, Moonshine forwards audio throughout each compatible stream, including while the window is in the background. On macOS, allow microphone access when prompted.
+
+This uses the [DuoStream/moonlight-mic](https://github.com/DuoStream/moonlight-mic) protocol. The host needs a compatible Apollo build and Steam audio drivers. Select **Microphone (Steam Streaming Microphone)** in the host voice app. Stock hosts that do not advertise support skip microphone capture. If the chosen device is unavailable, the stream continues without microphone audio.
+
 ## Upstream Moonlight downloads
 
 These links are for official Moonlight builds. Build Moonshine from source using the instructions below.

@@ -17,6 +17,7 @@ public:
     ~CoreAudioRenderer();
 
     bool prepareForPlayback(const OPUS_MULTISTREAM_CONFIGURATION* opusConfig) override;
+    bool needsReinit() const override { return m_needsReinit.load(); }
     virtual void updateMetrics() override;
     virtual void* getAudioBuffer(int* size) override;
     virtual bool submitAudio(int bytesWritten) override;
@@ -51,7 +52,7 @@ private:
     char *m_OutputDeviceName = nullptr;
     char m_OutputTransportType[5] {};
     char m_OutputDataSource[5] {};
-    const OPUS_MULTISTREAM_CONFIGURATION* m_opusConfig {};
+    OPUS_MULTISTREAM_CONFIGURATION m_opusConfig {};
 
     // buffers
     TPCircularBuffer m_RingBuffer {};

@@ -84,7 +84,41 @@ IAudioRenderer* Session::createAudioRenderer(const POPUS_MULTISTREAM_CONFIGURATI
     return nullptr;
 }
 
-bool Session::initializeAudioRenderer()
+bool Session::canPrepareStereoAudio() const
+{
+#ifdef HAVE_COREAUDIO
+    const auto backend = qgetenv("ML_AUDIO").toLower();
+    return m_StreamConfig.audioConfiguration == AUDIO_CONFIGURATION_STEREO &&
+           (backend == "coreaudio" || (backend.isEmpty() &&
+            m_Preferences->audioRenderer == StreamingPreferences::AUDIO_RENDERER_COREAUDIO));
+#else
+    return false;
+#endif
+}
+
+// Adapt Luma patch 0048 to keep the actual stereo output alive through
+// negotiation. Never open SDL or the microphone in the background task.
+Session::PreparedAudio Session::prepareStereoAudio()
+{
+#ifdef HAVE_COREAUDIO
+    if (canPrepareStereoAudio()) {
+        return std::async(std::launch::async | std::launch::deferred, []() -> std::unique_ptr<IAudioRenderer> {
+            OPUS_MULTISTREAM_CONFIGURATION config = {};
+            config.sampleRate = 48000;
+            config.samplesPerFrame = 240;
+            config.channelCount = 2;
+            auto output = std::make_unique<CoreAudioRenderer>();
+            if (!output->prepareForPlayback(&config)) {
+                return nullptr;
+            }
+            return output;
+        });
+    }
+#endif
+    return {};
+}
+
+bool Session::initializeAudioRenderer(std::unique_ptr<IAudioRenderer> renderer)
 {
     int error;
 
@@ -92,16 +126,18 @@ bool Session::initializeAudioRenderer()
     SDL_assert(m_AudioRenderer == nullptr);
     SDL_assert(m_OpusDecoder == nullptr);
 
-    m_AudioRenderer = createAudioRenderer(&m_OriginalAudioConfig);
+    if (!renderer) {
+        renderer.reset(createAudioRenderer(&m_OriginalAudioConfig));
+    }
 
     // We may be unable to create an audio renderer right now
-    if (m_AudioRenderer == nullptr) {
+    if (!renderer) {
         return false;
     }
 
     // Allow the chosen renderer to remap Opus channels as needed to ensure proper output
     m_ActiveAudioConfig = m_OriginalAudioConfig;
-    m_AudioRenderer->remapChannels(&m_ActiveAudioConfig);
+    renderer->remapChannels(&m_ActiveAudioConfig);
 
     // Create the Opus decoder with the renderer's preferred channel mapping
     m_OpusDecoder =
@@ -112,14 +148,16 @@ bool Session::initializeAudioRenderer()
                                         m_ActiveAudioConfig.mapping,
                                         &error);
     if (m_OpusDecoder == nullptr) {
-        delete m_AudioRenderer;
-        m_AudioRenderer = nullptr;
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "Failed to create decoder: %d",
                      error);
         return false;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(m_AudioRendererMutex);
+        m_AudioRenderer = std::move(renderer);
+    }
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                 "Audio stream has %d channels",
                 m_ActiveAudioConfig.channelCount);
@@ -164,17 +202,35 @@ bool Session::testAudio(int audioConfiguration)
 
 int Session::arInit(int /* audioConfiguration */,
                     const POPUS_MULTISTREAM_CONFIGURATION opusConfig,
-                    void* /* arContext */, int /* arFlags */)
+                    void* arContext, int /* arFlags */)
 {
     SDL_memcpy(&s_ActiveSession->m_OriginalAudioConfig, opusConfig, sizeof(*opusConfig));
-    s_ActiveSession->initializeAudioRenderer();
+    std::unique_ptr<IAudioRenderer> output;
+    auto* prepared = static_cast<PreparedAudio*>(arContext);
+    if (prepared && prepared->valid()) {
+        const auto start = LiGetMicroseconds();
+        output = prepared->get();
+        if (output && (opusConfig->sampleRate != 48000 || opusConfig->samplesPerFrame != 240 ||
+                       opusConfig->channelCount != 2 || output->needsReinit())) {
+            output.reset();
+        }
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "CoreAudio pre-open: %s, waited %.2f ms",
+                    output ? "reused" : "opening negotiated output", (LiGetMicroseconds() - start) / 1000.0);
+    }
+    if (!s_ActiveSession->initializeAudioRenderer(std::move(output))) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Audio output unavailable, will retry");
+        s_ActiveSession->m_AudioRecovery.failed(LiGetMicroseconds());
+    }
     return 0;
 }
 
 void Session::arCleanup()
 {
-    delete s_ActiveSession->m_AudioRenderer;
-    s_ActiveSession->m_AudioRenderer = nullptr;
+    std::unique_ptr<IAudioRenderer> output;
+    {
+        std::lock_guard<std::mutex> lock(s_ActiveSession->m_AudioRendererMutex);
+        output = std::move(s_ActiveSession->m_AudioRenderer);
+    }
 
     opus_multistream_decoder_destroy(s_ActiveSession->m_OpusDecoder);
     s_ActiveSession->m_OpusDecoder = nullptr;
@@ -198,19 +254,9 @@ void Session::arDecodeAndPlaySample(char* sampleData, int sampleLength)
     }
 #endif
 
-    // See if we need to drop this sample
-    if (s_ActiveSession->m_DropAudioEndTime != 0) {
-        if (SDL_TICKS_PASSED(SDL_GetTicks(), s_ActiveSession->m_DropAudioEndTime)) {
-            // Avoid calling SDL_GetTicks() now
-            s_ActiveSession->m_DropAudioEndTime = 0;
-
-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "Audio drop window has ended");
-        }
-        else {
-            // We're still in the drop window
-            return;
-        }
+    auto& recovery = s_ActiveSession->m_AudioRecovery;
+    if (recovery.draining() && recovery.discard(LiGetPendingAudioFrames())) {
+        return;
     }
 
     s_ActiveSession->m_AudioSampleCount++;
@@ -218,6 +264,12 @@ void Session::arDecodeAndPlaySample(char* sampleData, int sampleLength)
     // If audio is muted, don't decode or play the audio
     if (s_ActiveSession->m_AudioMuted) {
         return;
+    }
+
+    // A disconnected device may no longer drain its ring buffer. Handle
+    // notification before requesting space, even if the buffer is full.
+    if (s_ActiveSession->m_AudioRenderer && s_ActiveSession->m_AudioRenderer->needsReinit()) {
+        arCleanup();
     }
 
     if (s_ActiveSession->m_AudioRenderer != nullptr) {
@@ -259,30 +311,22 @@ void Session::arDecodeAndPlaySample(char* sampleData, int sampleLength)
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                         "Reinitializing audio renderer after failure");
 
-            opus_multistream_decoder_destroy(s_ActiveSession->m_OpusDecoder);
-            s_ActiveSession->m_OpusDecoder = nullptr;
-
-            delete s_ActiveSession->m_AudioRenderer;
-            s_ActiveSession->m_AudioRenderer = nullptr;
+            arCleanup();
         }
     }
 
-    // Only try to recreate the audio renderer every 200 samples (1 second)
-    // to avoid thrashing if the audio device is unavailable. It is
-    // safe to reinitialize here because we can't be torn down while
-    // the audio decoder/playback thread is still alive.
-    if (s_ActiveSession->m_AudioRenderer == nullptr && (s_ActiveSession->m_AudioSampleCount % 200) == 0) {
-        // Since we're doing this inline and audio initialization takes time, we need
-        // to drop samples to account for the time we've spent blocking audio rendering
-        // so we return to real-time playback and don't accumulate latency.
-        Uint32 audioReinitStartTime = SDL_GetTicks();
+    // Reopen immediately on device change. Back off only if opening fails.
+    if (!s_ActiveSession->m_AudioRenderer && recovery.canRetry(LiGetMicroseconds())) {
+        const auto start = LiGetMicroseconds();
         if (s_ActiveSession->initializeAudioRenderer()) {
-            Uint32 audioReinitStopTime = SDL_GetTicks();
-
-            s_ActiveSession->m_DropAudioEndTime = audioReinitStopTime + (audioReinitStopTime - audioReinitStartTime);
+            const int queued = LiGetPendingAudioFrames();
+            recovery.reopened(queued);
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "Audio reinitialization took %d ms - starting drop window",
-                        audioReinitStopTime - audioReinitStartTime);
+                        "Audio reopened in %.2f ms with %d queued frames",
+                        (LiGetMicroseconds() - start) / 1000.0, queued);
+        }
+        else {
+            recovery.failed(LiGetMicroseconds());
         }
     }
 }

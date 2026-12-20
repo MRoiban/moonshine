@@ -10,6 +10,13 @@ BandwidthTracker::BandwidthTracker(uint32_t windowSeconds, uint32_t bucketInterv
     buckets.resize(bucketCount);
 }
 
+void BandwidthTracker::Reset() {
+    std::lock_guard<std::mutex> lock(mtx);
+    for (auto& bucket : buckets) {
+        bucket = {};
+    }
+}
+
 // Add bytes recorded at the current time.
 void BandwidthTracker::AddBytes(size_t bytes) {
     std::lock_guard<std::mutex> lock(mtx);

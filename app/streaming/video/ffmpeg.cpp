@@ -299,10 +299,6 @@ void FFmpegVideoDecoder::reset()
     delete m_BackendRenderer;
 
     m_FrontendRenderer = m_BackendRenderer = nullptr;
-
-    if (m_CurrentTestMode != TestMode::TestFrameOnly) {
-        Stats::instance().LogGlobalVideoStats();
-    }
 }
 
 bool FFmpegVideoDecoder::initializeRendererInternal(IFFmpegRenderer* renderer, PDECODER_PARAMETERS params)
@@ -1635,6 +1631,7 @@ int FFmpegVideoDecoder::decoderThreadProcThunk(void *context)
 
 void FFmpegVideoDecoder::decoderThreadProc()
 {
+    unsigned int extraInputRequests = 0;
     while (!SDL_AtomicGet(&m_DecoderThreadShouldQuit)) {
         if (m_FramesIn == m_FramesOut) {
             VIDEO_FRAME_HANDLE handle;
@@ -1805,38 +1802,31 @@ void FFmpegVideoDecoder::decoderThreadProc()
                     // Restore default log level after a successful decode
                     av_log_set_level(AV_LOG_INFO);
 
-                    // Capture a frame timestamp to measuring pacing delay
-                    frame->pkt_dts = LiGetMicroseconds();
-
+                    const uint64_t decodedUs = LiGetMicroseconds();
+                    frame->pkt_dts = decodedUs;
+                    uint64_t receiveUs = 0;
                     if (!m_FrameInfoQueue.isEmpty()) {
-                        // Data buffers in the DU are not valid here!
-                        DECODE_UNIT du = m_FrameInfoQueue.dequeue();
-
-                        // Count time in avcodec_send_packet() and avcodec_receive_frame()
-                        // as time spent decoding. Also count time spent in the decode unit
-                        // queue because that's directly caused by decoder latency.
-                        Stats::instance().SubmitDecodeTimeUs(LiGetMicroseconds() - du.enqueueTimeUs);
-
-                        // Store the presentation time (90 kHz timebase)
-                        frame->pts = (int64_t)du.rtpTimestamp;
+                        const auto info = m_FrameInfoQueue.dequeue();
+                        Stats::instance().SubmitDecodeTimeUs(info.queueUs, decodedUs - info.decodeStartUs);
+                        frame->pts = info.rtpTimestamp;
+                        receiveUs = info.receiveUs;
                     }
-
-                    // Queue the frame for rendering (or render now if pacer is disabled)
-                    FramePacer::instance().submitFrame(frame);
+                    FramePacer::instance().submitFrame(frame, receiveUs);
                 }
                 else if (err == AVERROR(EAGAIN)) {
                     VIDEO_FRAME_HANDLE handle;
                     PDECODE_UNIT du;
 
-                    // No output data, so let's try to submit more input data,
-                    // while we're waiting for this to frame to come back.
-                    if (LiPollNextVideoFrame(&handle, &du)) {
-                        // FIXME: Handle EAGAIN on avcodec_send_packet() properly?
-                        LiCompleteVideoFrame(handle, submitDecodeUnit(du));
+                    ++extraInputRequests;
+                    // FFmpeg needs more input on EAGAIN. The queue wakes on
+                    // arrival or LiWakeWaitForVideoFrame() during teardown.
+                    if (!LiWaitForNextVideoFrame(&handle, &du)) {
+                        break;
                     }
-                    else {
-                        // No output data or input data. Let's wait a little bit.
-                        SDL_Delay(2);
+                    LiCompleteVideoFrame(handle, submitDecodeUnit(du));
+                    if (m_FramesIn == m_FramesOut) {
+                        // A failed submission flushed the decoder.
+                        break;
                     }
                 }
                 else {
@@ -1874,10 +1864,15 @@ void FFmpegVideoDecoder::decoderThreadProc()
             }
         }
     }
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Decoder requested more input %u times for %d output frames",
+                extraInputRequests, m_FramesOut);
 }
 
 int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
 {
+    const uint64_t decodeStartUs = LiGetMicroseconds();
     PLENTRY entry = du->bufferList;
     int err;
 
@@ -1948,6 +1943,12 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
                     errorstring,
                     du->frameNumber);
 
+        // A rejected packet can prevent the recovery IDR from being
+        // accepted. Discard its pending output and matching timestamps too.
+        avcodec_flush_buffers(m_VideoDecoderCtx);
+        m_FramesIn = m_FramesOut;
+        m_FrameInfoQueue.clear();
+
         // If we've failed a bunch of decodes in a row, the decoder/renderer is
         // clearly unhealthy, so let's generate a synthetic reset event to trigger
         // the event loop to destroy and recreate the decoder.
@@ -1966,7 +1967,9 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         return DR_NEED_IDR;
     }
 
-    m_FrameInfoQueue.enqueue(*du);
+    // Keep only timing metadata. Common-c frees the packet buffers on completion.
+    const auto queueUs = decodeStartUs >= du->enqueueTimeUs ? decodeStartUs - du->enqueueTimeUs : 0;
+    m_FrameInfoQueue.enqueue({du->frameNumber, du->rtpTimestamp, du->receiveTimeUs, queueUs, decodeStartUs});
 
     m_FramesIn++;
     return DR_OK;

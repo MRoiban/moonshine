@@ -1,6 +1,8 @@
 #pragma once
 
 #include "bandwidth.h"
+#include "delaytrend.h"
+#include "latencyhistogram.h"
 #include "floatbuffer.h"
 #include "qpc.h"
 #include "settings/streamingpreferences.h"
@@ -13,7 +15,11 @@ extern "C"
 #include "Limelight.h"
 }
 
+enum class FrameStage { HostInterval, Reassembly, DecodeQueue, Decode, FrameQueue, Render, GPU, Present, Client, Count };
+
 typedef struct _VIDEO_STATS {
+    std::array<LatencyHistogram, static_cast<size_t>(FrameStage::Count)> timings;
+    LatencyHistogram& timing(FrameStage stage) { return timings[static_cast<size_t>(stage)]; }
     uint32_t receivedFrames;
     uint32_t decodedFrames;
     uint32_t renderedFrames;
@@ -26,8 +32,9 @@ typedef struct _VIDEO_STATS {
     uint16_t maxHostProcessingLatency;
     uint32_t totalHostProcessingLatency;
     uint32_t framesWithHostProcessingLatency;
-    uint32_t totalReassemblyTimeUs;
+    uint64_t totalReassemblyTimeUs;
     uint64_t totalDecodeTimeUs;
+    uint64_t totalDecodeQueueUs;
     uint64_t totalPacerTimeUs;
     uint64_t totalPreWaitTimeUs;
     uint64_t totalRenderTimeUs;
@@ -42,11 +49,15 @@ typedef struct _VIDEO_STATS {
     uint64_t measurementStartUs;
 } VIDEO_STATS, *PVIDEO_STATS;
 
+enum class FixedTiming { Other, Scheduled, Earliest };
+
 class Stats
 {
   public:
 	// Singleton
     static Stats& instance();
+    void BeginSession();
+    void SetPaused(bool paused);
 
 	void SetMetadata(int videoFormat, int width, int height);
     bool GetShowGraphs();
@@ -58,11 +69,14 @@ class Stats
 
     // submitters for various types of data
     void SubmitVideoBytesAndReassemblyTime(PDECODE_UNIT decodeUnit, uint32_t droppedFrames);
-    void SubmitDecodeTimeUs(uint64_t decodeUs);
+    void SubmitDecodeTimeUs(uint64_t queueUs, uint64_t decodeUs);
     void SubmitDroppedFrame(int count);
     void SubmitAvgQueueSize(float avgQueueSize);
     void SubmitPacerTime(uint64_t pacerTimeUs);
-    void SubmitPresentTimeUs(uint64_t presentTimeUs, int presentMode);
+    void SubmitPresentTimeUs(uint64_t presentTimeUs, int presentMode, uint64_t clientTimeUs,
+                             FixedTiming timing = FixedTiming::Other);
+    void SubmitInvalidPresentation(bool earliest, bool zeroTimestamp);
+    void SubmitGpuTimeUs(uint64_t gpuUs);
     void SubmitRenderStats(double preWaitTimeMs, double renderTimeMs, bool hitDeadline);
 
   private:
@@ -74,17 +88,30 @@ class Stats
     void formatVideoStats(VIDEO_STATS& stats, char* output, size_t length);
 
     std::mutex m_mutex;
+    uint64_t m_PausedAtUs = 0;
+    uint64_t m_HiddenUs = 0;
+    uint64_t measurementTimeUs() const;
 
     // Moonlight stats overlay
     VIDEO_STATS m_ActiveWndVideoStats;
     VIDEO_STATS m_LastWndVideoStats;
     VIDEO_STATS m_GlobalVideoStats;
+
+    // Separate actual display timings when switching policies mid-stream.
+    struct PresentationStats {
+        LatencyHistogram delay;
+        LatencyHistogram client;
+        uint32_t zero = 0;
+        uint32_t invalid = 0;
+    };
+    PresentationStats m_Earliest, m_Scheduled;
     BandwidthTracker m_bwTracker;
+    DelayTrend m_DelayTrend;
+    uint32_t m_LastHostPts = 0;
     float m_avgQueueSize;
     double m_avgMbpsSmoothed;
 	int m_VideoFormat;
 	int m_Width;
 	int m_Height;
     int m_BitrateKbps;
-    bool m_ShowGraphs;
 };

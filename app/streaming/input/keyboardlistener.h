@@ -14,6 +14,8 @@ public:
         ShortcutUngrabInput,
         ShortcutToggleFullScreen,
         ShortcutToggleStatsOverlay,
+        ShortcutToggleGraphs,
+        ShortcutToggleEarliestPresent,
         ShortcutToggleMouseMode,
         ShortcutToggleCursorHide,
         ShortcutToggleMinimize,

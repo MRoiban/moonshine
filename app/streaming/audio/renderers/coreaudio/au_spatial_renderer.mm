@@ -17,23 +17,6 @@ AUSpatialRenderer::AUSpatialRenderer()
 {
     DEBUG_TRACE("AUSpatialRenderer construct");
 
-    AudioComponentDescription desc = {kAudioUnitType_Mixer,
-                                      kAudioUnitSubType_SpatialMixer,
-                                      kAudioUnitManufacturer_Apple,
-                                      0,
-                                      0};
-    AudioComponent comp = AudioComponentFindNext(NULL, &desc);
-    if (!comp) {
-        return;
-    }
-
-    OSStatus status = AudioComponentInstanceNew(comp, &m_Mixer);
-    if (status != noErr) {
-        CA_LogError(status, "Failed to create Spatial Mixer");
-        m_Mixer = nullptr;
-        return;
-    }
-
     StreamingPreferences *prefs = StreamingPreferences::get();
     g_HeadTracking.store(prefs->spatialAudioConfig == StreamingPreferences::SAC_HEAD_TRACKED);
 }
@@ -192,13 +175,28 @@ OSStatus inputCallback(void *inRefCon,
 
 bool AUSpatialRenderer::setup(AUSpatialMixerOutputType outputType, float sampleRate, int inChannelCount)
 {
-    if (!m_Mixer) {
+    // Creating Apple's spatial mixer can take seconds on a cold launch.
+    // Only pay that cost when the negotiated output actually uses it.
+    AudioComponentDescription desc = {kAudioUnitType_Mixer,
+                                      kAudioUnitSubType_SpatialMixer,
+                                      kAudioUnitManufacturer_Apple,
+                                      0,
+                                      0};
+    AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+    if (!comp) {
         return false;
     }
 
-     // Set the number of input elements (buses).
+    OSStatus status = AudioComponentInstanceNew(comp, &m_Mixer);
+    if (status != noErr) {
+        CA_LogError(status, "Failed to create Spatial Mixer");
+        m_Mixer = nullptr;
+        return false;
+    }
+
+    // Set the number of input elements (buses).
     uint32_t numInputs = 1;
-    OSStatus status = AudioUnitSetProperty(m_Mixer, kAudioUnitProperty_ElementCount, kAudioUnitScope_Input, 0, &numInputs, sizeof(numInputs));
+    status = AudioUnitSetProperty(m_Mixer, kAudioUnitProperty_ElementCount, kAudioUnitScope_Input, 0, &numInputs, sizeof(numInputs));
     if (status != noErr) {
         CA_LogError(status, "Failed to set AUSpatialRenderer numInputs to 1");
         return false;

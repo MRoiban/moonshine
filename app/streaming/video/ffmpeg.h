@@ -124,7 +124,14 @@ private:
     SDL_atomic_t m_DecoderThreadShouldQuit;
 
     // Data buffers in the queued DU are not valid
-    QQueue<DECODE_UNIT> m_FrameInfoQueue;
+    struct FrameInfo {
+        int frameNumber;
+        uint32_t rtpTimestamp;
+        uint64_t receiveUs;
+        uint64_t queueUs;
+        uint64_t decodeStartUs;
+    };
+    QQueue<FrameInfo> m_FrameInfoQueue;
 
     static const uint8_t k_H264TestFrame[];
     static const uint8_t k_HEVCMainTestFrame[];

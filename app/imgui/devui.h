@@ -79,6 +79,7 @@ struct DevUIConfig {
 #ifdef __APPLE__
     bool isProMotion = false;
     bool showMetalHud = false;
+    bool earliestPresent = true;
     bool proMotionAllowsVRR = false;
     bool captureGPUTrace = false;
     bool useEDR = true;

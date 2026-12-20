@@ -1,5 +1,8 @@
 #pragma once
 
+#include <future>
+#include <memory>
+#include <mutex>
 #include <QSemaphore>
 #include <QQuickWindow>
 
@@ -9,6 +12,8 @@
 #include "input/input.h"
 #include "video/decoder.h"
 #include "audio/renderers/renderer.h"
+#include "audio/micsender.h"
+#include "audio/recovery.h"
 #include "video/overlaymanager.h"
 
 #define SDL_CODE_FLUSH_WINDOW_EVENT_BARRIER 100
@@ -130,9 +135,14 @@ public:
         return m_OverlayManager;
     }
 
-    IAudioRenderer* getAudioRenderer()
+    // A device change may replace the renderer while the overlay is open.
+    template<typename Callback>
+    void withAudioRenderer(Callback callback)
     {
-        return m_AudioRenderer;
+        std::lock_guard<std::mutex> lock(m_AudioRendererMutex);
+        if (m_AudioRenderer) {
+            callback(*m_AudioRenderer);
+        }
     }
 
     SdlInputHandler* getInputHandler()
@@ -180,7 +190,10 @@ private:
 
     IAudioRenderer* createAudioRenderer(const POPUS_MULTISTREAM_CONFIGURATION opusConfig);
 
-    bool initializeAudioRenderer();
+    using PreparedAudio = std::future<std::unique_ptr<IAudioRenderer>>;
+    bool canPrepareStereoAudio() const;
+    PreparedAudio prepareStereoAudio();
+    bool initializeAudioRenderer(std::unique_ptr<IAudioRenderer> renderer = {});
 
     bool testAudio(int audioConfiguration);
 
@@ -276,6 +289,7 @@ private:
     SDL_Window* m_Window;
     IVideoDecoder* m_VideoDecoder;
     SDL_mutex* m_DecoderLock;
+    MicSender m_MicSender;
     bool m_AudioMuted;
     Uint32 m_FullScreenFlag;
     QQuickWindow* m_QtWindow;
@@ -295,11 +309,12 @@ private:
     int m_ActiveVideoFrameRate;
 
     OpusMSDecoder* m_OpusDecoder;
-    IAudioRenderer* m_AudioRenderer;
+    std::mutex m_AudioRendererMutex;
+    std::unique_ptr<IAudioRenderer> m_AudioRenderer;
     OPUS_MULTISTREAM_CONFIGURATION m_ActiveAudioConfig;
     OPUS_MULTISTREAM_CONFIGURATION m_OriginalAudioConfig;
     int m_AudioSampleCount;
-    Uint32 m_DropAudioEndTime;
+    AudioRecovery m_AudioRecovery;
 
     Overlay::OverlayManager m_OverlayManager;
 

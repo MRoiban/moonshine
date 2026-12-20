@@ -37,6 +37,8 @@ void DevUISettings::InitFromPrefs(StreamingPreferences& prefs)
 
 #ifdef __APPLE__
     cfg.maxFramesInFlight = std::clamp(prefs.vtMetalFramesInFlight, 2, 3);
+    cfg.earliestPresent = prefs.metalEarliestPresent;
+    cfg.showMetalHud = qEnvironmentVariableIntValue("MTL_HUD_ENABLED") == 1;
     cfg.spatialAudioConfig = prefs.spatialAudioConfig;
     cfg.useHeadTracking = prefs.spatialAudioConfig == StreamingPreferences::SAC_HEAD_TRACKED;
 #endif
@@ -208,9 +210,9 @@ void DevUISettings::ChangeAndApplyConfig(DevUIConfig& config)
                     old.useHeadTracking,
                     config.useHeadTracking);
 
-        if (Session::get()->getAudioRenderer() != nullptr) {
-             Session::get()->getAudioRenderer()->setHeadTracking(config.useHeadTracking);
-        }
+        Session::get()->withAudioRenderer([&](IAudioRenderer& renderer) {
+            renderer.setHeadTracking(config.useHeadTracking);
+        });
     }
 #endif
 
@@ -458,6 +460,10 @@ void DevUISettings::Render()
             configChanged |= ImGui::Checkbox("Show Stats", &cfg.showStats);
             ImGui::SameLine();
             configChanged |= ImGui::Checkbox("Show Performance Graphs", &cfg.showGraphs);
+            ImGui::SameLine();
+            HelpMarker("Delay trend compares video arrivals with the host frame clock. "
+                       "Sustained positive values mean frames are arriving progressively later. "
+                       "Negative values indicate catch-up. Units are milliseconds per second.");
 
     #ifdef __APPLE__
             configChanged |= ImGui::Checkbox("Show Metal HUD", &cfg.showMetalHud);
@@ -516,9 +522,9 @@ void DevUISettings::Render()
         #endif
 
             if (ImGui::CollapsingHeader("Audio")) {
-                if (Session::get()->getAudioRenderer() != nullptr) {
-                    Session::get()->getAudioRenderer()->updateMetrics();
-                }
+                Session::get()->withAudioRenderer([](IAudioRenderer& renderer) {
+                    renderer.updateMetrics();
+                });
 
                 ImGui::Text("Input stream: %s-channel Opus low-delay @ 48 kHz",
                     metrics.opusChannelCount == 6 ? "5.1" : metrics.opusChannelCount == 8 ? "7.1" : "2");

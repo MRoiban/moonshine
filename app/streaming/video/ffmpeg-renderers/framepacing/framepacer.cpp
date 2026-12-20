@@ -38,11 +38,11 @@ extern "C"
 //
 // Decoder thread (run from moonlight-common-c because DIRECT_SUBMIT)
 //   * calls submitFrame() to queue a new AVFrame to FrameQueue class via FrameQueue::instance().enqueue(frame)
-//   * Frames are dropped at enqueue time, in an alternating manner, when high water mark (default 2 + 1) is exceeded
-//   * IDR frames are never dropped
+//   * Earliest presentation keeps one pending decoded frame. Other modes apply
+//     the high water mark and give IDR frames priority.
 //
-// vsyncThread thread:
-//   * low-priority background thread responsible for tracking accurate vsync stats via GetFrameStatistics()
+// Synchronous vsync sources wait on a worker. Asynchronous sources invoke
+// signalVsyncTS() directly.
 //
 // main render loop thread:
 //   * calls waitForFrame() with a timeout, to wait for new frames to become available in FrameQueue
@@ -88,6 +88,12 @@ bool FramePacer::initialize(IFFmpegRenderer* renderer, PDECODER_PARAMETERS param
     m_RefreshRate = StreamUtils::getDisplayRefreshRateRational(window);
     m_StreamFps = params->frameRate;
     m_RendererAttributes = m_Renderer->getRendererAttributes();
+    // A previous stream may have used a different monitor or refresh rate.
+    m_LastSyncQpc = m_VsyncIntervalQpc = 0;
+    m_LastSyncTargetQpc.store(0);
+    m_VsyncTimestamp.store(0);
+    m_CurrentFramePts.store(0);
+    m_ewmaVsyncDriftQpc = 0;
     m_Stopping.store(false);
 
     // The frame pacing mode comes from Prefs, and is set prior to us being called
@@ -100,6 +106,7 @@ bool FramePacer::initialize(IFFmpegRenderer* renderer, PDECODER_PARAMETERS param
 
     // cache some misc info we show in stats but don't update often
     Stats::instance().SetMetadata(params->videoFormat, params->width, params->height);
+    Stats::instance().SetPaused(renderer->isRenderPaused());
 
     FrameCadence::instance().init(m_RefreshRate.hz, static_cast<double>(m_StreamFps));
 
@@ -119,6 +126,7 @@ bool FramePacer::initialize(IFFmpegRenderer* renderer, PDECODER_PARAMETERS param
 
     // Start FrameQueue so it's ready to receive new frames
     FrameQueue::instance().setHighWaterMark(FRAME_QUEUE_HIGH);
+    m_EarliestPresentation.store(renderer->prefersEarliestPresentation());
     FrameQueue::instance().start();
 
     if (m_Renderer->isVsyncTimingSupported()) {
@@ -168,7 +176,9 @@ bool FramePacer::initialize(IFFmpegRenderer* renderer, PDECODER_PARAMETERS param
             m_VsyncSource = nullptr;
         }
 
-        if (m_VsyncSource != nullptr) {
+        // DisplayLink and Wayland deliver their own callbacks. A second
+        // thread waking up on every refresh has nothing to do for them.
+        if (m_VsyncSource && !m_VsyncSource->isAsync()) {
             m_VsyncThread = SDL_CreateThread(FramePacer::vsyncThread, "FramePacerVsync", this);
         }
     }
@@ -280,34 +290,46 @@ int FramePacer::renderThread(void* context)
 
     // Don't run the main loop until the first frame is available
     while (!FrameQueue::instance().count() && !me->stopping()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        me->waitForFrame(1000.0);
     }
 
     while (!me->stopping()) {
-        // Get overall deadline we must hit to not overshoot Present
-        uint64_t deadline = me->getNextVBlankQpc(&t0);
+        // Refresh the decoder's queue policy on the render thread, where
+        // changes to the presentation mode and display take effect.
+        const bool immediate = me->GetPacingMode() == StreamingPreferences::FRAME_PACING_IMMEDIATE;
+        const bool earliest = me->m_Renderer->prefersEarliestPresentation();
+        me->m_EarliestPresentation.store(earliest);
+        uint64_t deadline = 0;
+        if (immediate && earliest) {
+            t0 = QpcNow();
+        } else {
+            deadline = me->getNextVBlankQpc(&t0);
+        }
 
         me->m_Renderer->waitToRender();
         t1 = QpcNow();
 
         // wait for a frame + avg render time (display-locked mode only)
-        double maxWaitMs = std::max(0.0, QpcToMs(deadline - t1) - ewmaRenderMs - bufferMs);
-
-        // Immediate mode may need to wait a while for a new frame, don't tie it to vsync interval
-        bool isImmediate = me->m_FramePacingMode.load() == StreamingPreferences::FRAME_PACING_IMMEDIATE;
-        if (isImmediate) {
-            maxWaitMs = 1000.0;
+        double maxWaitMs = 1000.0;
+        if (!immediate && !me->m_Renderer->isRenderPaused()) {
+            maxWaitMs = deadline > t1 ? std::max(0.0, QpcToMs(deadline - t1) - ewmaRenderMs - bufferMs) : 0.0;
         }
         me->waitForFrame(maxWaitMs);
         if (me->stopping()) {
             break;
         }
-        t2 = QpcNow();
+        // An arbitrary frame wait can span multiple refreshes. Use a fresh
+        // deadline for diagnostics, with no scheduled target for Metal.
+        if (immediate && earliest) {
+            deadline = me->getNextVBlankQpc(&t2);
+        } else {
+            t2 = QpcNow();
+        }
 
         bool hitDeadline = true;
-        uint64_t presentTargetQpc = deadline;
+        uint64_t presentTargetQpc = immediate && earliest ? 0 : deadline;
 
-        bool didRender = isImmediate ? me->renderModeImmediate() : me->renderModeDisplayLocked();
+        bool didRender = immediate ? me->renderModeImmediate() : me->renderModeDisplayLocked();
         t3 = QpcNow();
         if (me->stopping()) break;
         if (!didRender) {
@@ -321,6 +343,7 @@ int FramePacer::renderThread(void* context)
         // lowest possible latency, but everything depends on the sleep being very precise.
         bool vsyncEnabled = me->m_Renderer->isVsyncEnabled();
         if (!vsyncEnabled) {
+            presentTargetQpc = deadline;
             hitDeadline = me->waitBeforePresent(presentTargetQpc, MsToQpc(ewmaPresentAccuracyMs));
         }
         t4 = QpcNow();
@@ -330,7 +353,7 @@ int FramePacer::renderThread(void* context)
         t5 = QpcNow();
 
         // Graph frametime only for new frames
-        bool isRepeatFrame = true;
+        [[maybe_unused]] bool isRepeatFrame = true;
         int64_t currentFramePts = me->getCurrentFramePts();
         if (currentFramePts != lastFramePts) {
             if (lastPresentTime > 0) {
@@ -488,6 +511,7 @@ bool FramePacer::renderModeImmediate()
     Stats::instance().SubmitPacerTime(beforeRenderUs - static_cast<uint64_t>(m_CurrentFrame->pkt_dts));
 
     renderCurrentFrame();
+    if (!m_Renderer->hasFrameToPresent()) return false;
 
     FQLog("> Frame rendered [mode immediate] [pts: %.3fs] [%.3ffps] [%.3fhz] [queued %d] [dropped %d]\n",
           m_CurrentFrame->pts / 90000.0,
@@ -504,6 +528,7 @@ bool FramePacer::renderModeImmediate()
 // Always presents at max refresh rate, using either a new frame or a cached previous frame.
 bool FramePacer::renderModeDisplayLocked()
 {
+    bool freshFrame = false;
     // Consume frame(s) according to cadence
 	int advanceCount =  FrameCadence::instance().decideAdvanceCount();
 
@@ -528,6 +553,7 @@ bool FramePacer::renderModeDisplayLocked()
 			av_frame_free(&m_CurrentFrame);
 		}
 		m_CurrentFrame = newFrame;
+        freshFrame = true;
         m_CurrentFramePts.store(m_CurrentFrame->pts);
 	}
 
@@ -536,12 +562,12 @@ bool FramePacer::renderModeDisplayLocked()
 		return false;
 	}
 
-    // Count time spent in FrameQueue
-    uint64_t beforeRenderUs = LiGetMicroseconds();
-    Stats::instance().SubmitPacerTime(beforeRenderUs - static_cast<uint64_t>(m_CurrentFrame->pkt_dts));
+    if (freshFrame) {
+        Stats::instance().SubmitPacerTime(LiGetMicroseconds() - static_cast<uint64_t>(m_CurrentFrame->pkt_dts));
+    }
 
-    // Render it
     renderCurrentFrame();
+    if (!m_Renderer->hasFrameToPresent()) return false;
 
     FQLog(
         "> Frame rendered [mode display-locked] [pts: %.3fs] [stream %.3ffps] [display %.3fhz] "
@@ -615,7 +641,7 @@ int64_t FramePacer::getCurrentFramePts()
 
 // end main thread
 
-static inline int frameAttachUserdata(AVFrame* frame, int64_t prevPts)
+static inline int frameAttachUserdata(AVFrame* frame, int64_t prevPts, uint64_t receiveUs)
 {
     if (!frame) {
         return AVERROR(EINVAL);
@@ -632,13 +658,14 @@ static inline int frameAttachUserdata(AVFrame* frame, int64_t prevPts)
 
     MLFrameData* data = (MLFrameData*) buf->data;
     data->prevPts = prevPts;
+    data->receiveUs = receiveUs;
     frame->opaque_ref = buf;
 
     return 0;
 }
 
 // called by decoder thread
-void FramePacer::submitFrame(AVFrame* frame)
+void FramePacer::submitFrame(AVFrame* frame, uint64_t receiveUs)
 {
     if (stopping()) {
         av_frame_free(&frame);
@@ -647,10 +674,9 @@ void FramePacer::submitFrame(AVFrame* frame)
 
     // Update cadence from pts, and store the previous frame's pts with this frame,
     // which gives us the ability to accurately pace frames on a VRR display.
+    const int64_t prevPts = frame->pts ? FrameCadence::instance().observeFramePts(frame->pts) : 0;
+    frameAttachUserdata(frame, prevPts, receiveUs);
     if (frame->pts) {
-        int64_t prevPts = FrameCadence::instance().observeFramePts(frame->pts);
-        frameAttachUserdata(frame, prevPts);
-
         // If this is the first frame we've seen, set our anchor point
         if (m_RemoteAnchorPts == 0) {
             m_RemoteAnchorPts = frame->pts;
@@ -658,7 +684,9 @@ void FramePacer::submitFrame(AVFrame* frame)
         }
     }
 
-    int dropCount = FrameQueue::instance().enqueue(frame);
+    const bool latestOnly = m_EarliestPresentation.load() &&
+                            GetPacingMode() == StreamingPreferences::FRAME_PACING_IMMEDIATE;
+    int dropCount = FrameQueue::instance().enqueue(frame, latestOnly);
     if (dropCount) {
         Stats::instance().SubmitDroppedFrame(dropCount);
     }
@@ -699,39 +727,16 @@ int FramePacer::vsyncThread(void* context)
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Unable to set vsync thread to high priority: %s", SDL_GetError());
     }
 
-    bool async = me->m_VsyncSource->isAsync();
     while (!me->stopping()) {
-        if (async) {
-            // Wait for the VSync source to invoke signalVsyncTS()
-            me->waitUntilVsync();
-        }
-        else {
-            // Let the VSync source wait in the context of our thread
-            if (!me->m_VsyncSource->waitForVsync()) {
-                // Fall back to a fixed delay if the VSync source fails. Waiting on
-                // m_WaitVsync lets deinit() wake us immediately.
-                double rr = me->m_RefreshRate.hz > 0.0 ? me->m_RefreshRate.hz : 60.0;
-                std::unique_lock<std::mutex> lock(me->m_FrameStatsLock);
-                me->m_WaitVsync.wait_for(lock,
-                                         std::chrono::microseconds((int64_t)(1000000.0 / rr)),
-                                         [me] { return me->stopping(); });
-            }
-        }
-
-        if (me->stopping()) {
-            break;
+        if (!me->m_VsyncSource->waitForVsync()) {
+            // Recover from a failed synchronous wait without spinning.
+            double rr = me->m_RefreshRate.hz > 0.0 ? me->m_RefreshRate.hz : 60.0;
+            std::unique_lock<std::mutex> lock(me->m_FrameStatsLock);
+            me->m_WaitVsync.wait_for(lock,
+                                     std::chrono::microseconds((int64_t)(1000000.0 / rr)),
+                                     [me] { return me->stopping(); });
         }
     }
-
-    // XXX vsync thread should update:
-    // FrameCadence::instance().setDisplayHz() to track real performance of the display
-    // m_LastSyncQpc: last vsync timestamp provided by the system
-    // m_VsyncIntervalQpc - estimated average vsync interval
-    // m_ewmaVsyncDriftQpc - moving average of drift, if targeting present to vblank interval (m_LastSyncQpc -
-    // m_LastSyncTarget)
-
-    // Win32 D3D: use GetFrameStatistics() to look at recent frame data
-    // Mac: DisplayLink callback provides timestamps
 
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "vsyncThread stopped");
 
@@ -740,7 +745,7 @@ int FramePacer::vsyncThread(void* context)
 
 void FramePacer::signalVsyncTS(double timestamp, double deadline)
 {
-    if (stopping()) return;
+    if (stopping() || !(deadline > timestamp)) return;
 
     // Inform the renderer about the native timestamps
     m_Renderer->notifyVsyncTimestamps(timestamp, deadline);
@@ -763,25 +768,6 @@ void FramePacer::signalVsyncTS(double timestamp, double deadline)
         }
     }
 
-    static double lastDeadline = 0.0;
-    if (lastDeadline > 0.0) {
-        double interval = deadline - lastDeadline;
-        FQLog("signalVsyncTS(): interval %.3fms timestamp %f, deadline %f, drift %.3f (avg %.3f)\n",
-            interval * 1000.0, timestamp, deadline, QpcToMs(driftQpc), QpcToMs(m_ewmaVsyncDriftQpc));
-    }
-    lastDeadline = deadline;
-
-    m_WaitVsync.notify_all();
-}
-
-// wait until the next vsync
-void FramePacer::waitUntilVsync()
-{
-    std::unique_lock<std::mutex> lock(m_FrameStatsLock);
-    uint64_t lastSyncQpc = m_LastSyncQpc;
-    m_WaitVsync.wait(lock, [&]() {
-        return m_LastSyncQpc > lastSyncQpc || stopping();
-    });
 }
 
 // Caller often needs now and the vsync interval, since this needs locking
@@ -802,8 +788,9 @@ uint64_t FramePacer::getNextVBlankQpc(uint64_t* now)
         interval = m_VsyncIntervalQpc;
         uint64_t next = m_LastSyncQpc + static_cast<int64_t>(m_ewmaVsyncDriftQpc);
 
-        while (next < *now) {
-            next += interval;
+        if (next < *now) {
+            const uint64_t behind = *now - next;
+            next += ((behind - 1) / interval + 1) * interval;
         }
         target = next;
     }

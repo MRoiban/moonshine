@@ -103,6 +103,16 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
                                      platformAllowsWindowActions);
     m_KeyboardListener.remapShortcut(SdlKeyboardListener::ShortcutToggleStatsOverlay,
                                      SDLK_s, SDL_SCANCODE_S, streamShortcutModifiers);
+#if defined(Q_OS_DARWIN) && defined(HAVE_FFMPEG) && !defined(IMGUI_DISABLE)
+    const bool metalShortcuts = prefs.rendererSelection == StreamingPreferences::RS_METAL ||
+                                prefs.rendererSelection == StreamingPreferences::RS_AUTO;
+    m_KeyboardListener.remapShortcut(SdlKeyboardListener::ShortcutToggleGraphs,
+                                     SDLK_g, SDL_SCANCODE_G, streamShortcutModifiers, metalShortcuts);
+    m_KeyboardListener.remapShortcut(SdlKeyboardListener::ShortcutToggleEarliestPresent,
+                                     SDLK_p, SDL_SCANCODE_P, streamShortcutModifiers,
+                                     metalShortcuts && prefs.enableVsync &&
+                                     prefs.framePacingMode == StreamingPreferences::FRAME_PACING_IMMEDIATE);
+#endif
     m_KeyboardListener.remapShortcut(SdlKeyboardListener::ShortcutToggleMouseMode,
                                      SDLK_m, SDL_SCANCODE_M, streamShortcutModifiers);
     m_KeyboardListener.remapShortcut(SdlKeyboardListener::ShortcutToggleCursorHide,

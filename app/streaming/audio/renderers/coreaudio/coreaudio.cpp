@@ -228,7 +228,7 @@ bool CoreAudioRenderer::prepareForPlayback(const OPUS_MULTISTREAM_CONFIGURATION*
     }
 
     OSStatus status = noErr;
-    m_opusConfig = opusConfig;
+    m_opusConfig = *opusConfig;
 
     // Request the OS set our buffer close to the Opus packet size
     m_AudioPacketDuration = (opusConfig->samplesPerFrame / (opusConfig->sampleRate / 1000)) / 1000.0;
@@ -319,7 +319,7 @@ bool CoreAudioRenderer::prepareForPlayback(const OPUS_MULTISTREAM_CONFIGURATION*
     }
 
     DevUISettings::instance().UpdateMetrics([&](DevUIMetrics& metrics) {
-        metrics.opusChannelCount = m_opusConfig->channelCount;
+        metrics.opusChannelCount = m_opusConfig.channelCount;
         SDL_strlcpy(metrics.audioOutputDeviceName, m_OutputDeviceName ? m_OutputDeviceName : "", sizeof(metrics.audioOutputDeviceName));
         metrics.audioFrameDurationMs = m_AudioPacketDuration * 1000;
         metrics.audioSampleRate = m_OutputASBD.mSampleRate;
@@ -341,7 +341,7 @@ void CoreAudioRenderer::updateMetrics()
     DevUISettings::instance().UpdateMetrics([&](DevUIMetrics& metrics) {
         metrics.audioDropCount += m_DropCount.exchange(0);
         metrics.audioDropCountUnderrun += m_DropCountUnderrun.exchange(0);
-        int bytesPerMs = (m_OutputASBD.mSampleRate * m_opusConfig->channelCount * sizeof(float)) / 1000;
+        int bytesPerMs = (m_OutputASBD.mSampleRate * m_opusConfig.channelCount * sizeof(float)) / 1000;
         metrics.audioInBufferMs = (float)m_QueuedAudioSize.load() / bytesPerMs;
     });
 }
@@ -545,8 +545,8 @@ bool CoreAudioRenderer::initRingBuffer()
 
     bool ok = TPCircularBufferInit(&m_RingBuffer,
                                    sizeof(float) *
-                                   m_opusConfig->channelCount *
-                                   m_opusConfig->samplesPerFrame *
+                                   m_opusConfig.channelCount *
+                                   m_opusConfig.samplesPerFrame *
                                    packetsToBuffer);
     if (!ok) return false;
 
@@ -669,7 +669,7 @@ void* CoreAudioRenderer::getAudioBuffer(int* size)
     // of our frame size.
     uint32_t bytesFree;
     void *ptr = TPCircularBufferHead(&m_RingBuffer, &bytesFree);
-    int bytesPerFrame = m_opusConfig->channelCount * sizeof(float);
+    int bytesPerFrame = m_opusConfig.channelCount * sizeof(float);
     *size = qMin(*size, (int)(bytesFree / bytesPerFrame) * bytesPerFrame);
 
     m_BufferFilledBytes = m_RingBuffer.length - bytesFree;

@@ -1,5 +1,9 @@
 #include "streaming/session.h"
 
+#if defined(Q_OS_DARWIN) && defined(HAVE_FFMPEG) && !defined(IMGUI_DISABLE)
+#include "imgui/devui.h"
+#endif
+
 #include <Limelight.h>
 #include "SDL_compat.h"
 
@@ -127,6 +131,22 @@ void SdlInputHandler::performKeyboardShortcut(SdlKeyboardListener::Shortcut shor
         Session::get()->getOverlayManager().setOverlayState(Overlay::OverlayDebug,
                                                             !Session::get()->getOverlayManager().isOverlayEnabled(Overlay::OverlayDebug));
         break;
+
+#if defined(Q_OS_DARWIN) && defined(HAVE_FFMPEG) && !defined(IMGUI_DISABLE)
+    case SdlKeyboardListener::ShortcutToggleEarliestPresent:
+        DevUISettings::instance().SetConfig([](DevUIConfig& config) {
+            config.earliestPresent = !config.earliestPresent;
+        });
+        break;
+    case SdlKeyboardListener::ShortcutToggleGraphs: {
+        const bool show = !Stats::instance().GetShowGraphs();
+        Stats::instance().SetShowGraphs(show);
+        DevUISettings::instance().SetConfig([show](DevUIConfig& config) {
+            config.showGraphs = show;
+        });
+        break;
+    }
+#endif
 
     case SdlKeyboardListener::ShortcutToggleMouseMode:
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,

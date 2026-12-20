@@ -19,7 +19,6 @@ FrameQueue& FrameQueue::instance()
 }
 
 FrameQueue::FrameQueue():
-    m_Capacity(5),
     m_Count(0),
     m_Head(0),
     m_Tail(0),
@@ -29,7 +28,6 @@ FrameQueue::FrameQueue():
     m_ReadyTolerance90k(900), // 10ms
     m_DropLateTolerance90k(900) // 10ms
 {
-    m_Buffer.assign(m_Capacity, Entry {});
 }
 
 bool FrameQueue::isFrameIDR(AVFrame* frame) const
@@ -198,14 +196,39 @@ int FrameQueue::unsafeEnqueue(AVFrame* frame, int frameDropTarget)
     return dropCount;
 }
 
-int FrameQueue::enqueue(AVFrame* frame)
+int FrameQueue::enqueue(AVFrame* frame, bool latestOnly)
 {
     if (!frame) {
         return 0;
     }
 
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    return unsafeEnqueue(frame, m_HighWaterMark);
+    std::unique_lock<std::mutex> lock(m_Mutex);
+    if (paused()) {
+        lock.unlock();
+        dropFrame(frame);
+        return 0;
+    }
+    if (!latestOnly || !m_Count) {
+        return unsafeEnqueue(frame, m_HighWaterMark);
+    }
+
+    // The decoder has already consumed any reference frames. Replace only
+    // pending output, never the frame currently owned by the renderer.
+    // A switch from timestamp pacing can leave more than one queued frame.
+    std::array<AVFrame*, m_Capacity> superseded;
+    const int count = m_Count;
+    for (int i = 0; i < count; ++i) {
+        superseded[i] = popEntry().frame;
+    }
+    pushEntry({frame, frame->pts, LiGetMicroseconds()});
+    m_DroppedLast = false;
+    lock.unlock();
+
+    // Releasing decoder surfaces can be expensive. Let the renderer proceed.
+    for (int i = 0; i < count; ++i) {
+        dropFrame(superseded[i]);
+    }
+    return count;
 }
 
 void FrameQueue::waitForEnqueue(int num, double timeoutMs)

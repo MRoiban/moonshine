@@ -30,19 +30,55 @@ Stats::Stats():
     m_VideoFormat(0),
     m_Width(0),
     m_Height(0),
-    m_BitrateKbps(100 * 1024),
-    m_ShowGraphs {false}
+    m_BitrateKbps(100 * 1024)
 {
-    SDL_zero(m_ActiveWndVideoStats);
-    SDL_zero(m_LastWndVideoStats);
-    SDL_zero(m_GlobalVideoStats);
+    BeginSession();
+}
 
-    m_ActiveWndVideoStats.measurementStartUs = LiGetMicroseconds();
+void Stats::BeginSession()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_ActiveWndVideoStats = {};
+    m_LastWndVideoStats = {};
+    m_GlobalVideoStats = {};
+    m_Earliest = {};
+    m_Scheduled = {};
+    m_PausedAtUs = m_HiddenUs = 0;
+    m_avgQueueSize = 0;
+    m_avgMbpsSmoothed = 0;
+    m_bwTracker.Reset();
+    m_DelayTrend = {};
+    m_LastHostPts = 0;
+    ImGuiPlots::instance().clearData();
+}
+
+// Measurement windows use visible playback time. Metal keeps decoding while
+// occluded so the client can resume without waiting for a key frame.
+uint64_t Stats::measurementTimeUs() const
+{
+    return (m_PausedAtUs ? m_PausedAtUs : LiGetMicroseconds()) - m_HiddenUs;
+}
+
+void Stats::SetPaused(bool paused)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (paused == (m_PausedAtUs != 0)) return;
+    if (paused) {
+        m_PausedAtUs = LiGetMicroseconds();
+    }
+    else {
+        m_HiddenUs += LiGetMicroseconds() - m_PausedAtUs;
+        m_PausedAtUs = 0;
+        m_DelayTrend = {};
+        m_LastHostPts = 0;
+    }
 }
 
 void Stats::SetMetadata(int videoFormat, int width, int height)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    m_DelayTrend = {};
+    m_LastHostPts = 0;
     m_VideoFormat = videoFormat;
     m_Width = width;
     m_Height = height;
@@ -51,19 +87,27 @@ void Stats::SetMetadata(int videoFormat, int width, int height)
 
 bool Stats::GetShowGraphs()
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_ShowGraphs;
+    return ImGuiPlots::instance().isEnabled();
 }
 
 void Stats::SetShowGraphs(bool enabled)
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_ShowGraphs = enabled;
+    // Queue depth still feeds the text overlay via observeFloatReturnAvg.
+    if (enabled && !GetShowGraphs()) {
+        for (int i = 0; i < PlotCount; ++i) {
+            if (i != PLOT_QUEUED_FRAMES) {
+                ImGuiPlots::instance().get(i).buffer.clear();
+            }
+        }
+    }
+    ImGuiPlots::instance().setEnabled(enabled);
 }
 
 // Called every frame, if true is returned, the stats text is refreshed
 bool Stats::ShouldUpdateDisplay(bool isVisible, char* output, size_t length)
 {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_PausedAtUs || !m_ActiveWndVideoStats.measurementStartUs) return false;
     bool shouldUpdate = false;
 
     if (ImGuiPlots::instance().isEnabled()) {
@@ -73,13 +117,12 @@ bool Stats::ShouldUpdateDisplay(bool isVisible, char* output, size_t length)
     }
 
     // Process stats once per second
-    if (LiGetMicroseconds() > m_ActiveWndVideoStats.measurementStartUs + 1000000) {
-        std::lock_guard<std::mutex> lock(m_mutex);
+    if (measurementTimeUs() > m_ActiveWndVideoStats.measurementStartUs + 1000000) {
 
         if (isVisible) {
             // Display using data from the last 2 window periods
             VIDEO_STATS lastTwoWndStats = {};
-            addVideoStats(m_LastWndVideoStats, lastTwoWndStats);
+            if (m_LastWndVideoStats.measurementStartUs) addVideoStats(m_LastWndVideoStats, lastTwoWndStats);
             addVideoStats(m_ActiveWndVideoStats, lastTwoWndStats);
 
             formatVideoStats(lastTwoWndStats, output, length);
@@ -90,9 +133,9 @@ bool Stats::ShouldUpdateDisplay(bool isVisible, char* output, size_t length)
         addVideoStats(m_ActiveWndVideoStats, m_GlobalVideoStats);
 
         // Move this window into the last window slot and clear it for next window
-        memcpy(&m_LastWndVideoStats, &m_ActiveWndVideoStats, sizeof(VIDEO_STATS));
-        SDL_zero(m_ActiveWndVideoStats);
-        m_ActiveWndVideoStats.measurementStartUs = LiGetMicroseconds();
+        m_LastWndVideoStats = m_ActiveWndVideoStats;
+        m_ActiveWndVideoStats = {};
+        m_ActiveWndVideoStats.measurementStartUs = measurementTimeUs();
     }
 
     return shouldUpdate;
@@ -101,10 +144,27 @@ bool Stats::ShouldUpdateDisplay(bool isVisible, char* output, size_t length)
 void Stats::LogGlobalVideoStats()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_GlobalVideoStats.renderedFps > 0 || m_GlobalVideoStats.renderedFrames != 0) {
-        char videoStatsStr[1024];
-        formatVideoStats(m_GlobalVideoStats, videoStatsStr, sizeof(videoStatsStr));
+    if (m_ActiveWndVideoStats.measurementStartUs) {
+        VIDEO_STATS session = m_GlobalVideoStats;
+        addVideoStats(m_ActiveWndVideoStats, session);
+        auto logPolicy = [](const char* policy, const PresentationStats& stats) {
+            if (!stats.delay.samples && !stats.zero && !stats.invalid) return;
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Metal fixed Immediate %s: %u valid, %u zero, %u invalid timestamps; "
+                        "submit to display P50/P95 %.1f/%.1f ms, first packet to display (%u samples) P50/P95 %.1f/%.1f ms",
+                        policy, stats.delay.samples, stats.zero, stats.invalid,
+                        stats.delay.percentile(50) / 1000.0, stats.delay.percentile(95) / 1000.0,
+                        stats.client.samples, stats.client.percentile(50) / 1000.0, stats.client.percentile(95) / 1000.0);
+        };
+        logPolicy("earliest", m_Earliest);
+        logPolicy("scheduled", m_Scheduled);
+        char videoStatsStr[2048];
+        formatVideoStats(session, videoStatsStr, sizeof(videoStatsStr));
 
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Visible session: %u received, %u rendered, %u valid display timestamps, %.2f s hidden",
+                    session.receivedFrames, session.renderedFrames, session.timing(FrameStage::Present).samples,
+                    (m_HiddenUs + (m_PausedAtUs ? LiGetMicroseconds() - m_PausedAtUs : 0)) / 1000000.0);
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "\n%s\n------------------\n%s", "Global video stats", videoStatsStr);
     }
 }
@@ -119,6 +179,10 @@ void Stats::LogGlobalVideoStats()
 void Stats::SubmitVideoBytesAndReassemblyTime(PDECODE_UNIT decodeUnit, uint32_t droppedFrames)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_PausedAtUs) return;
+    if (!m_ActiveWndVideoStats.measurementStartUs) {
+        m_ActiveWndVideoStats.measurementStartUs = measurementTimeUs();
+    }
     m_ActiveWndVideoStats.receivedFrames++;
     m_ActiveWndVideoStats.totalFrames++;
 
@@ -126,8 +190,10 @@ void Stats::SubmitVideoBytesAndReassemblyTime(PDECODE_UNIT decodeUnit, uint32_t 
     m_bwTracker.AddBytes(decodeUnit->fullLength);
 
     // reassembly time
-    uint32_t reassemblyUs = (uint32_t) (decodeUnit->enqueueTimeUs - decodeUnit->receiveTimeUs);
+    const uint64_t reassemblyUs = decodeUnit->enqueueTimeUs >= decodeUnit->receiveTimeUs
+            ? decodeUnit->enqueueTimeUs - decodeUnit->receiveTimeUs : 0;
     m_ActiveWndVideoStats.totalReassemblyTimeUs += reassemblyUs;
+    m_ActiveWndVideoStats.timing(FrameStage::Reassembly).add(reassemblyUs);
 
     // Host processing latency
     uint16_t frameHPL = decodeUnit->frameHostProcessingLatency;
@@ -152,13 +218,19 @@ void Stats::SubmitVideoBytesAndReassemblyTime(PDECODE_UNIT decodeUnit, uint32_t 
     }
     ImGuiPlots::instance().observeFloat(PLOT_DROPPED_NETWORK, (float) droppedFrames);
 
-    // Host frametime graph, uses raw 90kHz units to avoid rounding errors
-    static uint32_t lastHostPts = 0;
-    if (lastHostPts != 0) {
-        const uint32_t delta90k = (uint32_t) (decodeUnit->rtpTimestamp - lastHostPts);
-        ImGuiPlots::instance().observeFloat(PLOT_HOST_FRAMETIME, (float) (delta90k / 90.0f));
+    if (m_DelayTrend.update(decodeUnit->enqueueTimeUs, decodeUnit->rtpTimestamp)) {
+        ImGuiPlots::instance().observeFloat(PLOT_DELAY_TREND, (float)m_DelayTrend.slopeMsPerSec());
     }
-    lastHostPts = (uint32_t) decodeUnit->rtpTimestamp;
+
+    // Host frametime graph, uses raw 90kHz units to avoid rounding errors
+    if (m_LastHostPts != 0) {
+        const uint32_t delta90k = (uint32_t) (decodeUnit->rtpTimestamp - m_LastHostPts);
+        if (delta90k && delta90k < 0x80000000u) {
+            m_ActiveWndVideoStats.timing(FrameStage::HostInterval).add(uint64_t(delta90k) * 1000 / 90);
+            ImGuiPlots::instance().observeFloat(PLOT_HOST_FRAMETIME, delta90k / 90.0f);
+        }
+    }
+    m_LastHostPts = (uint32_t) decodeUnit->rtpTimestamp;
 
 #ifndef IMGUI_DISABLE
     DevUISettings::instance().UpdateMetrics([&](DevUIMetrics& metrics) {
@@ -171,10 +243,13 @@ void Stats::SubmitVideoBytesAndReassemblyTime(PDECODE_UNIT decodeUnit, uint32_t 
 #endif
 }
 
-// Time in milliseconds we spent decoding one frame, it is added up to later be divided by decodedFrames
-void Stats::SubmitDecodeTimeUs(uint64_t decodeUs)
+void Stats::SubmitDecodeTimeUs(uint64_t queueUs, uint64_t decodeUs)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_PausedAtUs) return;
+    m_ActiveWndVideoStats.timing(FrameStage::DecodeQueue).add(queueUs);
+    m_ActiveWndVideoStats.timing(FrameStage::Decode).add(decodeUs);
+    m_ActiveWndVideoStats.totalDecodeQueueUs += queueUs;
     m_ActiveWndVideoStats.totalDecodeTimeUs += decodeUs;
     m_ActiveWndVideoStats.decodedFrames++;
 }
@@ -182,6 +257,7 @@ void Stats::SubmitDecodeTimeUs(uint64_t decodeUs)
 void Stats::SubmitDroppedFrame(int count)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_PausedAtUs) return;
     m_ActiveWndVideoStats.pacerDroppedFrames += count;
 
     // Note: pacer dropped frame(s) have already been included in totalFrames
@@ -200,27 +276,54 @@ void Stats::SubmitAvgQueueSize(float avgQueueSize)
     m_avgQueueSize = avgQueueSize;
 }
 
-// Time in microseconds we spent in the frame pacer, and time for rendering the frame.
-// Also increments the rendered frame count.
+// Queue time is recorded once per fresh frame, never for a repeated display refresh.
 void Stats::SubmitPacerTime(uint64_t pacerTimeUs)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_PausedAtUs) return;
+    m_ActiveWndVideoStats.timing(FrameStage::FrameQueue).add(pacerTimeUs);
     m_ActiveWndVideoStats.totalPacerTimeUs += pacerTimeUs;
 }
 
 // Present-to-display latency: time in microseconds from present submit to being shown on display
-void Stats::SubmitPresentTimeUs(uint64_t presentTimeUs, int presentMode)
+void Stats::SubmitPresentTimeUs(uint64_t presentTimeUs, int presentMode, uint64_t clientTimeUs, FixedTiming timing)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_PausedAtUs) return;
+    m_ActiveWndVideoStats.timing(FrameStage::Present).add(presentTimeUs);
+    if (clientTimeUs) m_ActiveWndVideoStats.timing(FrameStage::Client).add(clientTimeUs);
     m_ActiveWndVideoStats.totalPresentTimeUs += presentTimeUs;
     m_ActiveWndVideoStats.presentMode = presentMode;
+    if (timing != FixedTiming::Other) {
+        auto& stats = timing == FixedTiming::Earliest ? m_Earliest : m_Scheduled;
+        stats.delay.add(presentTimeUs);
+        if (clientTimeUs) stats.client.add(clientTimeUs);
+    }
+}
+
+void Stats::SubmitInvalidPresentation(bool earliest, bool zeroTimestamp)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_PausedAtUs) return;
+    auto& stats = earliest ? m_Earliest : m_Scheduled;
+    if (zeroTimestamp) ++stats.zero;
+    else ++stats.invalid;
+}
+
+void Stats::SubmitGpuTimeUs(uint64_t gpuUs)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_PausedAtUs) m_ActiveWndVideoStats.timing(FrameStage::GPU).add(gpuUs);
 }
 
 // High-level render loop timings
 void Stats::SubmitRenderStats(double preWaitTimeMs, double renderTimeMs, bool hitDeadline)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_ActiveWndVideoStats.totalRenderTimeUs += static_cast<uint64_t>(renderTimeMs * 1000);
+    if (m_PausedAtUs) return;
+    const auto renderUs = static_cast<uint64_t>(renderTimeMs * 1000);
+    m_ActiveWndVideoStats.timing(FrameStage::Render).add(renderUs);
+    m_ActiveWndVideoStats.totalRenderTimeUs += renderUs;
     m_ActiveWndVideoStats.renderedFrames++;
 
     if (hitDeadline) {
@@ -238,6 +341,9 @@ void Stats::SubmitRenderStats(double preWaitTimeMs, double renderTimeMs, bool hi
 
 void Stats::addVideoStats(VIDEO_STATS& src, VIDEO_STATS& dst)
 {
+    for (size_t i = 0; i < src.timings.size(); ++i) {
+        dst.timings[i].merge(src.timings[i]);
+    }
     dst.receivedFrames += src.receivedFrames;
     dst.decodedFrames += src.decodedFrames;
     dst.renderedFrames += src.renderedFrames;
@@ -248,11 +354,12 @@ void Stats::addVideoStats(VIDEO_STATS& src, VIDEO_STATS& dst)
     dst.missedDeadlines += src.missedDeadlines;
     dst.totalReassemblyTimeUs += src.totalReassemblyTimeUs;
     dst.totalDecodeTimeUs += src.totalDecodeTimeUs;
+    dst.totalDecodeQueueUs += src.totalDecodeQueueUs;
     dst.totalPacerTimeUs += src.totalPacerTimeUs;
     dst.totalRenderTimeUs += src.totalRenderTimeUs;
     dst.totalPreWaitTimeUs += src.totalPreWaitTimeUs;
     dst.totalPresentTimeUs += src.totalPresentTimeUs;
-    dst.presentMode = src.presentMode;
+    if (src.timing(FrameStage::Present).samples) dst.presentMode = src.presentMode;
 
     if (dst.minHostProcessingLatency == 0) {
         dst.minHostProcessingLatency = src.minHostProcessingLatency;
@@ -282,7 +389,7 @@ void Stats::addVideoStats(VIDEO_STATS& src, VIDEO_STATS& dst)
     // The following code assumes the global measure was already started first
     SDL_assert(dst.measurementStartUs <= src.measurementStartUs);
 
-    double timeDiffSecs = (double) (LiGetMicroseconds() - dst.measurementStartUs) / 1000000.0;
+    double timeDiffSecs = std::max<uint64_t>(1, measurementTimeUs() - dst.measurementStartUs) / 1000000.0;
     dst.totalFps = (double) dst.totalFrames / timeDiffSecs;
     dst.receivedFps = (double) dst.receivedFrames / timeDiffSecs;
     dst.decodedFps = (double) dst.decodedFrames / timeDiffSecs;
@@ -440,7 +547,17 @@ void Stats::formatVideoStats(VIDEO_STATS& stats, char* output, size_t length)
     }
 
     if (stats.renderedFrames != 0) {
-        char rttString[32];
+        const auto presented = stats.timing(FrameStage::Present).samples;
+        const auto queued = stats.timing(FrameStage::FrameQueue).samples;
+        char presentAverage[32] = "N/A";
+        if (presented) {
+            snprintf(presentAverage, sizeof(presentAverage), "%.2f", stats.totalPresentTimeUs / 1000.0 / presented);
+        }
+        char rttString[48];
+        char trend[32] = "warming up";
+        if (m_DelayTrend.ready()) {
+            snprintf(trend, sizeof(trend), "%+.1f ms/s", m_DelayTrend.slopeMsPerSec());
+        }
 
         if (stats.lastRtt != 0) {
             snprintf(rttString, sizeof(rttString), "%u ms (variance: %u ms)", stats.lastRtt, stats.lastRttVariance);
@@ -452,26 +569,57 @@ void Stats::formatVideoStats(VIDEO_STATS& stats, char* output, size_t length)
         ret = snprintf(&output[offset],
                        length - offset,
                        "Frames dropped by your network connection: %.2f%%\n"
-                       "Frames dropped due to network jitter: %.2f%%\n"
+                       "Frames skipped by the frame pacer: %.2f%%\n"
                        "Average network latency: %s\n"
-                       "Average reassembly/decoding time: %.2f/%.2f ms\n"
+                       "Video delay trend: %s\n"
+                       "Reassembly / decoder queue / decode: %.2f/%.2f/%.2f ms\n"
                        "Average frames in queue: %.1f\n"
-                       "Average frame queue/render/present delay: %.2f/%.2f/%.2f ms\n",
+                       "Average frame queue/render/present delay: %.2f/%.2f/%s ms\n",
                        stats.totalFrames ? (double) stats.networkDroppedFrames / stats.totalFrames * 100 : 0.0f,
                        stats.totalFrames ? (double) stats.pacerDroppedFrames / stats.totalFrames * 100 : 0.0f,
-                       rttString,
-                       stats.decodedFrames ? (double) stats.totalReassemblyTimeUs / 1000.0 / stats.decodedFrames : 0.0f,
+                       rttString, trend,
+                       stats.receivedFrames ? (double) stats.totalReassemblyTimeUs / 1000.0 / stats.receivedFrames : 0.0f,
+                       stats.decodedFrames ? (double) stats.totalDecodeQueueUs / 1000.0 / stats.decodedFrames : 0.0f,
                        stats.decodedFrames ? (double) stats.totalDecodeTimeUs / 1000.0 / stats.decodedFrames : 0.0f,
                        m_avgQueueSize,
-                       stats.renderedFrames ? (double) stats.totalPacerTimeUs / 1000.0 / stats.renderedFrames : 0.0f,
+                       queued ? (double) stats.totalPacerTimeUs / 1000.0 / queued : 0.0f,
                        stats.renderedFrames ? (double) stats.totalRenderTimeUs / 1000.0 / stats.renderedFrames : 0.0f,
-                       stats.renderedFrames ? (double) stats.totalPresentTimeUs / 1000.0 / stats.renderedFrames : 0.0f);
+                       presentAverage);
         if (ret < 0 || (size_t) ret >= (length - offset)) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Error: Stats::formatVideoStats length overflow");
             return;
         }
 
         offset += ret;
+        // GPU time overlaps submit-to-display. The client row follows each
+        // new frame from first packet to presentation, without summing stages.
+        constexpr const char* labels[] = {"Host frame interval", "Reassembly", "Decoder queue",
+                                          "Decode", "Frame queue", "CPU render", "GPU execution",
+                                          "Submit to display", "First packet to display"};
+        static_assert(std::size(labels) == static_cast<size_t>(FrameStage::Count));
+        ret = snprintf(output + offset, length - offset, "\n%-24s %7s %7s %7s\n",
+                       "Timing (ms)", "P50", "P95", "P99");
+        if (ret < 0 || (size_t)ret >= length - offset) return;
+        offset += ret;
+        for (size_t i = 0; i < stats.timings.size(); ++i) {
+            const auto& histogram = stats.timings[i];
+            if (!histogram.samples) continue;
+            char values[3][12];
+            constexpr unsigned ranks[] = {50, 95, 99};
+            for (size_t q = 0; q < std::size(ranks); ++q) {
+                const auto us = histogram.percentile(ranks[q]);
+                if (us == LatencyHistogram::Overflow) {
+                    snprintf(values[q], sizeof(values[q]), ">1000");
+                }
+                else {
+                    snprintf(values[q], sizeof(values[q]), "%.1f", us / 1000.0);
+                }
+            }
+            ret = snprintf(output + offset, length - offset, "%-24s %7s %7s %7s\n",
+                           labels[i], values[0], values[1], values[2]);
+            if (ret < 0 || (size_t)ret >= length - offset) return;
+            offset += ret;
+        }
     }
 }
 
@@ -490,22 +638,7 @@ static inline ImPlotPoint clampGetter(int idx, void* data)
 
 void Stats::RenderGraphs()
 {
-    if (!m_ShowGraphs) {
-        return;
-    }
-
-    // we malloc a buffer for each stat only once and reuse it each frame
-    // for performance.
-    SDL_assert(PlotCount == 7);
-    static float* buffers[7] = {
-        (float*) malloc(sizeof(float) * 512),
-        (float*) malloc(sizeof(float) * 512),
-        (float*) malloc(sizeof(float) * 512),
-        (float*) malloc(sizeof(float) * 512),
-        (float*) malloc(sizeof(float) * 512),
-        (float*) malloc(sizeof(float) * 512),
-        (float*) malloc(sizeof(float) * 512)
-    };
+    static float buffers[PlotCount][FloatBuffer::kDefaultCapacity];
 
     static int selectedPlot = -1;
     static bool showSelectedPlot = false;
@@ -515,14 +648,13 @@ void Stats::RenderGraphs()
 
     // Scale relative to 4K
     float scale = std::min(workSize.x / 3840.0f, workSize.y / 2160.0f);
-    float graphW = 850.0f * scale;
+    float graphW = 825.0f * scale;
     float graphH = 150.0f * scale;
 
-    // Row 1: 3 graphs
-    // Row 2: 3 graphs
+    // Two rows of four graphs
     float itemSpacingX = ImGui::GetStyle().ItemSpacing.x;
     float itemSpacingY = ImGui::GetStyle().ItemSpacing.y;
-    float row1Width = (3 * graphW) + (2 * itemSpacingX);
+    float row1Width = (4 * graphW) + (3 * itemSpacingX) + 2 * ImGui::GetStyle().WindowPadding.x;
     float totalHeight = (2 * graphH) + (2 * itemSpacingY) + 25;
 
     // Anchor to top-right
@@ -539,9 +671,10 @@ void Stats::RenderGraphs()
 
         float minY = 0.0f;
         float maxY = 0.0f;
-        std::size_t countF = plot.buffer.copyInto(buffers[i], 512, minY, maxY);
+        std::size_t countF = plot.buffer.copyInto(buffers[i], FloatBuffer::kDefaultCapacity, minY, maxY);
         float avgF = plot.buffer.average();
         if (!countF) {
+            ImGui::Dummy(ImVec2(width, height));
             return;
         }
 
@@ -600,10 +733,14 @@ void Stats::RenderGraphs()
 
         if (ImPlot::BeginPlot(label, ImVec2(width, height), plotFlags)) {
             ImPlot::SetupAxes(nullptr, nullptr, axisFlags, axisFlags);
-            ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, (double) countF - 1.0, ImGuiCond_Always);
+            ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, std::max(1.0, (double) countF - 1.0), ImGuiCond_Always);
 
-            // Scale the bitrate graph to the configured bitrate
-            if (i == PLOT_BANDWIDTH) {
+            // Center the trend on zero and scale bitrate to the configured limit.
+            if (i == PLOT_DELAY_TREND) {
+                scaleMax = std::max(5.0f, std::max(std::abs(minY), std::abs(maxY)) * 1.1f);
+                scaleMin = -scaleMax;
+            }
+            else if (i == PLOT_BANDWIDTH) {
                 scaleMin = -0.1f;
                 scaleMax = ((float)m_BitrateKbps * 1.2f) / 1024.0f;
             }
@@ -644,8 +781,8 @@ void Stats::RenderGraphs()
         ImGui::PopID();
     };
 
-    const int row1[3] = {PLOT_FRAMETIME, PLOT_DROPPED_NETWORK, PLOT_QUEUED_FRAMES};
-    for (int c = 0; c < 3; ++c) {
+    const int row1[] = {PLOT_FRAMETIME, PLOT_DROPPED_NETWORK, PLOT_QUEUED_FRAMES, PLOT_PRESENT_DELAY};
+    for (int c = 0; c < 4; ++c) {
         if (c > 0) {
             ImGui::SameLine(0.0f, itemSpacingX);
         }
@@ -653,8 +790,8 @@ void Stats::RenderGraphs()
     }
 
     ImGui::Dummy(ImVec2(1.0f, itemSpacingY));
-    const int row2[3] = {PLOT_HOST_FRAMETIME, PLOT_DROPPED_PACER, PLOT_BANDWIDTH};
-    for (int c = 0; c < 3; ++c) {
+    const int row2[] = {PLOT_HOST_FRAMETIME, PLOT_DROPPED_PACER, PLOT_BANDWIDTH, PLOT_DELAY_TREND};
+    for (int c = 0; c < 4; ++c) {
         if (c > 0) {
             ImGui::SameLine(0.0f, itemSpacingX);
         }
@@ -668,26 +805,11 @@ void Stats::RenderGraphs()
 
         float minY = 0.0f;
         float maxY = 0.0f;
-        std::size_t countF = plot.buffer.copyInto(buffers[selectedPlot], 512, minY, maxY);
+        std::size_t countF = plot.buffer.copyInto(buffers[selectedPlot], FloatBuffer::kDefaultCapacity, minY, maxY);
 
         if (!countF) {
             showSelectedPlot = false;
             return;
-        }
-
-        float scaleMin = FLT_MAX;
-        float scaleMax = FLT_MAX;
-
-        if (!std::isnan(plot.desc.scaleTarget)) {
-            float ideal = (float) plot.desc.scaleTarget;
-            scaleMin = ideal - (2 * ideal);
-            scaleMax = ideal + (2 * ideal);
-        }
-        if (!std::isnan(plot.desc.scaleMin)) {
-            scaleMin = plot.desc.scaleMin;
-        }
-        if (!std::isnan(plot.desc.scaleMax)) {
-            scaleMax = plot.desc.scaleMax;
         }
 
         ImGui::SetNextWindowSize(ImVec2(900.0f, 300.0f), ImGuiCond_FirstUseEver);
@@ -711,7 +833,9 @@ void Stats::RenderGraphs()
 
                 int axFlags = ImPlotAxisFlags_NoLabel | ImPlotAxisFlags_NoSideSwitch | ImPlotAxisFlags_NoHighlight;
                 ImPlot::SetupAxes(nullptr, nullptr, axFlags, axFlags);
-                ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0f, 65.0f, ImGuiCond_Always);
+                const float pad = std::max(1.0f, (maxY - minY) * 0.1f);
+                ImPlot::SetupAxisLimits(ImAxis_Y1, std::min(0.0f, minY) - pad,
+                                        std::max(0.0f, maxY) + pad, ImGuiCond_Always);
 
                 clampData ctx {buffers[selectedPlot], plot.desc.clampMax};
                 ImPlot::PlotLineG(plot.desc.unit, clampGetter, &ctx, (int) countF, spec);

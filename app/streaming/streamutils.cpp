@@ -88,7 +88,7 @@ Uint32 StreamUtils::getPlatformWindowFlags()
 #endif
 }
 
-SDL_Window* StreamUtils::createTestWindow()
+SDL_Window* StreamUtils::createTestWindow(int x, int y)
 {
     SDL_Window* testWindow;
     Uint32 baseFlags = 0;
@@ -112,14 +112,14 @@ SDL_Window* StreamUtils::createTestWindow()
     }
 
     // Try to add the platform-specific flags first and fall back if that fails
-    testWindow = SDL_CreateWindow("", 0, 0, 1280, 720,
+    testWindow = SDL_CreateWindow("", x, y, 1280, 720,
                                   baseFlags | StreamUtils::getPlatformWindowFlags());
     if (!testWindow) {
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                     "Failed to create test window with platform flags: %s",
                     SDL_GetError());
 
-        testWindow = SDL_CreateWindow("", 0, 0, 1280, 720, baseFlags);
+        testWindow = SDL_CreateWindow("", x, y, 1280, 720, baseFlags);
         if (!testWindow) {
             return nullptr;
         }

@@ -213,6 +213,7 @@ SOURCES += \
     streaming/input/reltouch.cpp \
     streaming/session.cpp \
     streaming/audio/audio.cpp \
+    streaming/audio/micsender.cpp \
     streaming/audio/renderers/sdlaud.cpp \
     gui/computermodel.cpp \
     gui/appmodel.cpp \
@@ -255,10 +256,14 @@ HEADERS += \
     streaming/input/keyboardlistener.h \
     streaming/session.h \
     streaming/audio/renderers/renderer.h \
+    streaming/audio/recovery.h \
+    streaming/audio/micsender.h \
     streaming/audio/renderers/sdl.h \
     gui/computermodel.h \
     gui/appmodel.h \
     streaming/video/decoder.h \
+    streaming/latencyhistogram.h \
+    streaming/delaytrend.h \
     streaming/bandwidth.h \
     streaming/floatbuffer.h \
     streaming/streamutils.h \
@@ -465,6 +470,7 @@ macx {
         streaming/audio/renderers/coreaudio/TPCircularBuffer.h \
         streaming/video/ffmpeg-renderers/pacer/displaylink_source.h \
         streaming/video/ffmpeg-renderers/pacer/mainthreadcall.h \
+        streaming/video/ffmpeg-renderers/vt_metal_sizing.h \
         streaming/video/ffmpeg-renderers/vt.h
 }
 discord-rpc {
@@ -548,6 +554,7 @@ else:win32:CONFIG(debug, debug|release): LIBS += -L$$OUT_PWD/../moonlight-common
 else:unix: LIBS += -L$$OUT_PWD/../moonlight-common-c/ -lmoonlight-common-c
 
 INCLUDEPATH += $$PWD/../moonlight-common-c/moonlight-common-c/src
+INCLUDEPATH += $$PWD/../moonlight-common-c
 DEPENDPATH += $$PWD/../moonlight-common-c/moonlight-common-c/src
 
 win32:CONFIG(release, debug|release): LIBS += -L$$OUT_PWD/../qmdnsengine/release/ -lqmdnsengine
@@ -618,6 +625,10 @@ macx {
     system(sed -i -e 's/VERSION/$$cat(version.txt)/g' $$OUT_PWD/moonshine-Info.plist)
 
     QMAKE_INFO_PLIST = $$OUT_PWD/moonshine-Info.plist
+    # qmake emits the bundle plist rule without a prerequisite on incremental builds.
+    bundle_plist.target = $${TARGET}.app/Contents/Info.plist
+    bundle_plist.depends = $$QMAKE_INFO_PLIST
+    QMAKE_EXTRA_TARGETS += bundle_plist
 
     APP_BUNDLE_RESOURCES.files = moonlight.icns deploy/macos/spatial-audio.entitlements
     APP_BUNDLE_RESOURCES.path = Contents/Resources

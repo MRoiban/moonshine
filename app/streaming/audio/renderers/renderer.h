@@ -14,6 +14,8 @@ public:
         // optional
     }
 
+    virtual bool needsReinit() const { return false; }
+
     virtual void* getAudioBuffer(int* size) = 0;
 
     // Return false if an unrecoverable error has occurred and the renderer must be reinitialized

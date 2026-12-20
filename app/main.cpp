@@ -473,6 +473,15 @@ int main(int argc, char *argv[])
         Path::initialize(false);
     }
 
+#ifdef Q_OS_DARWIN
+    // Metal loads the HUD at device creation, which can happen during Qt
+    // startup. Per-layer configuration alone cannot load it later.
+    if (!qEnvironmentVariableIsSet("MTL_HUD_ENABLED") &&
+            QSettings().value(StreamingPreferences::MetalHudKey, false).toBool()) {
+        qputenv("MTL_HUD_ENABLED", "1");
+    }
+#endif
+
     // Override the default QML cache directory with the one we chose
     if (qEnvironmentVariableIsEmpty("QML_DISK_CACHE_PATH")) {
         qputenv("QML_DISK_CACHE_PATH", Path::getQmlCacheDir().toUtf8());
